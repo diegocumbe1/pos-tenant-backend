@@ -36,7 +36,7 @@ export const DEFAULT_PUBLIC_BOOKING_COPY: Record<
     staffSingular: 'especialista',
     staffPlural: 'especialistas',
     inquiryMessage:
-      'Hola {negocio} 👋 Me interesa el servicio *{servicio}*. ¿Tienen disponibilidad para agendar? Quedo atento(a).',
+      'Hola {negocio}, me interesa el servicio *{servicio}*. ¿Tienen disponibilidad para agendar? Quedo atento(a).',
   },
   // Gimnasio: lo que se agenda por la web es una sesión con entrenador.
   fitness: {
@@ -49,7 +49,7 @@ export const DEFAULT_PUBLIC_BOOKING_COPY: Record<
     staffSingular: 'entrenador',
     staffPlural: 'entrenadores',
     inquiryMessage:
-      'Hola {negocio} 👋 Me interesa *{servicio}*. ¿Qué horarios tienen disponibles? Quedo atento(a).',
+      'Hola {negocio}, me interesa *{servicio}*. ¿Qué horarios tienen disponibles? Quedo atento(a).',
   },
   resources: {
     itemSingular: 'espacio',
@@ -61,7 +61,7 @@ export const DEFAULT_PUBLIC_BOOKING_COPY: Record<
     staffSingular: 'responsable',
     staffPlural: 'responsables',
     inquiryMessage:
-      'Hola {negocio} 👋 Quiero consultar disponibilidad de *{servicio}*. ¿Qué horarios hay? Quedo atento(a).',
+      'Hola {negocio}, quiero consultar disponibilidad de *{servicio}*. ¿Qué horarios hay? Quedo atento(a).',
   },
 };
 
