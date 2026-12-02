@@ -71,6 +71,51 @@ function monthlyEquivalent(amount: number, frequency: string): number {
 }
 
 /** Los aportes con plata prestada se pueden abonar; los ahorros no se deben. */
+/**
+ * Subtotales de un origen por contraparte ("TC Paola", "TC Alexandra").
+ * Agrupa sin distinguir mayúsculas ni espacios de más; muestra el nombre como se
+ * escribió la primera vez. Los movimientos sin nombre van al final como `null`.
+ */
+function counterpartySubtotals(
+  items: Array<{
+    counterpartyName: string | null;
+    amountCOP: number;
+    repayable: boolean;
+    repaidCOP: number;
+    outstandingCOP: number;
+  }>,
+) {
+  const byKey = new Map<
+    string,
+    {
+      name: string | null;
+      totalCOP: number;
+      repaidCOP: number;
+      outstandingCOP: number;
+      count: number;
+    }
+  >();
+  for (const item of items) {
+    const name = item.counterpartyName?.replace(/\s+/g, ' ').trim() || null;
+    const key = name ? name.toLocaleLowerCase('es') : '';
+    const row = byKey.get(key) ?? {
+      name,
+      totalCOP: 0,
+      repaidCOP: 0,
+      outstandingCOP: 0,
+      count: 0,
+    };
+    row.totalCOP += item.amountCOP;
+    row.repaidCOP += item.repayable ? item.repaidCOP : 0;
+    row.outstandingCOP += item.repayable ? item.outstandingCOP : 0;
+    row.count += 1;
+    byKey.set(key, row);
+  }
+  return [...byKey.values()].sort((a, b) =>
+    a.name === null ? 1 : b.name === null ? -1 : b.totalCOP - a.totalCOP,
+  );
+}
+
 function isRepayable(m: CapitalMovement): boolean {
   if (m.kind === 'LOAN_IN') return true;
   if (!CONTRIBUTIONS.includes(m.kind) || m.inKind) return false;
@@ -784,6 +829,8 @@ export class CapitalService {
         note: string | null;
         interestRatePct: number | null;
         interestPeriod: string | null;
+        /** De quién o de qué tarjeta salió ("TC Paola"). */
+        counterpartyName: string | null;
         expenses: Array<{ concept: string; amountCOP: number }>;
       }>;
     };
@@ -828,6 +875,7 @@ export class CapitalService {
           note: r.note,
         })),
         note: m.fundingNote ?? m.note,
+        counterpartyName: m.counterpartyName?.trim() || null,
         interestRatePct:
           m.interestRateBps !== null ? m.interestRateBps / 100 : null,
         interestPeriod: m.interestPeriod,
@@ -853,6 +901,7 @@ export class CapitalService {
       .map((g) => ({
         ...g,
         items: g.items.sort((a, b) => a.date.localeCompare(b.date)),
+        byCounterparty: counterpartySubtotals(g.items),
       }))
       .sort((a, b) => b.totalCOP - a.totalCOP);
   }
@@ -978,8 +1027,10 @@ export class CapitalService {
           ? dto.repaysMovementId
           : null,
       paidFromBusiness: kind === 'LOAN_REPAYMENT' ? dto.paidFromBusiness : null,
+      // LOAN_OUT: a quién le prestó el negocio. Aportes y préstamos que entran:
+      // de quién o de qué tarjeta salió la plata ("TC Paola"), para sumar por cada uno.
       counterpartyName:
-        kind === 'LOAN_OUT'
+        kind === 'LOAN_OUT' || funded
           ? dto.counterpartyName !== undefined
             ? dto.counterpartyName.trim() || null
             : undefined

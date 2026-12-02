@@ -122,7 +122,10 @@ export class CreateCapitalMovementDto {
   @IsBoolean()
   paidOutsideBusiness?: boolean;
 
-  /** Solo LOAN_OUT: a quién le prestó el negocio. */
+  /**
+   * LOAN_OUT: a quién le prestó el negocio. Aportes y préstamos recibidos: de
+   * quién o de qué tarjeta salió la plata ("TC Paola").
+   */
   @IsOptional()
   @IsString()
   @MaxLength(120)

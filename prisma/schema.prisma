@@ -1874,7 +1874,7 @@ model CapitalMovement {
   moneyAccount        MoneyAccount? @relation(fields: [moneyAccountId], references: [id], onDelete: SetNull)
   /// Aporte que pagó directamente un gasto: nunca pasó por una cuenta.
   paidOutsideBusiness Boolean?
-  /// Solo LOAN_OUT: a quién le prestó el negocio.
+  /// LOAN_OUT: a quién le prestó el negocio. Aportes y LOAN_IN: de quién o de qué tarjeta salió ("TC Paola").
   counterpartyName    String?
 
   @@index([tenantId, branchId, deletedAt, occurredAt])
@@ -5542,6 +5542,34 @@ model PlatformAlert {
   @@unique([type, tenantId, dueDay])
   @@index([createdAt])
   @@map("platform_alerts")
+}
+
+/// Posible comprobante de pago que un cliente mandó al WhatsApp de Lynko.
+/// Se guarda la imagen (o PDF) y queda pendiente hasta que el super-admin lo
+/// confirme (registra el pago) o lo descarte. Lynko nunca lo aprueba solo.
+model PlatformPaymentProof {
+  id          String    @id @default(cuid())
+  tenantId    String
+  /// Teléfono del remitente, en dígitos con indicativo.
+  phone       String
+  chatId      String
+  /// Id del mensaje en WhatsApp: el mismo mensaje no crea dos comprobantes.
+  waMessageId String    @unique
+  mimeType    String
+  /// Ruta en el bucket privado.
+  storagePath String
+  caption     String?
+  receivedAt  DateTime  @default(now())
+  /// `pending` · `confirmed` · `dismissed`
+  status      String    @default("pending")
+  paymentId   String?
+  resolvedBy  String?
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([status, receivedAt])
+  @@index([tenantId])
+  @@map("platform_payment_proofs")
 }
 
 // ─── QR permanentes (tarjeta de presentación) ─────────────────────────────────
