@@ -21,6 +21,7 @@ import { AddItemsDto } from './dto/add-items.dto';
 import { CloseOrderDto } from './dto/close-order.dto';
 import { RegisterPaymentDto } from './dto/payment.dto';
 import { VoidOrderDto } from './dto/void-order.dto';
+import { CancelOrderItemDto } from './dto/cancel-order-item.dto';
 
 @ApiTags('Orders')
 @ApiBearerAuth()
@@ -83,6 +84,16 @@ export class OrdersController {
     @Body() dto: CloseOrderDto,
   ) {
     return this.ordersService.close(ctx, id, dto);
+  }
+
+  @Patch(':id/items/:lineKey/cancel')
+  cancelItem(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Param('lineKey') lineKey: string,
+    @Body() dto: CancelOrderItemDto,
+  ) {
+    return this.ordersService.cancelOrderItem(ctx, id, lineKey, dto);
   }
 
   @Patch(':id/void')

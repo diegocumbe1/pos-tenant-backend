@@ -17,6 +17,7 @@ import { CloseOrderDto } from './dto/close-order.dto';
 import { RegisterPaymentDto } from './dto/payment.dto';
 import { VoidOrderDto } from './dto/void-order.dto';
 import { CancelKitchenTicketDto } from './dto/cancel-kitchen-ticket.dto';
+import { CancelOrderItemDto } from './dto/cancel-order-item.dto';
 import {
   KITCHEN_TICKET_UPDATED,
   KitchenTicketUpdatedEvent,
@@ -849,6 +850,293 @@ export class OrdersService {
     } satisfies KitchenTicketUpdatedEvent);
 
     return this.findOne(ctx, ticket.orderId);
+  }
+
+  // Anula unidades de UN producto ya enviado a cocina, sin entregar y sin
+  // pagar (el cliente lo canceló). Funciona aunque la mesa ya tenga pagos de
+  // otros productos: esos pagos no se tocan, y al quitar el producto el total
+  // vuelve a cuadrar con lo cobrado para poder cerrar.
+  async cancelOrderItem(
+    ctx: TenantContext,
+    orderId: string,
+    lineKey: string,
+    dto: CancelOrderItemDto,
+  ) {
+    // Por defecto solo el dueño; el dueño se lo da a otros roles desde Roles y
+    // permisos ("Cancelar envío / eliminar producto"). Aplica igual con
+    // pantalla de cocina o solo con comandas impresas.
+    if (
+      !ctx.isRoot &&
+      ctx.roleCode !== 'OWNER' &&
+      !ctx.permissions.has('restaurant:orders:cancel-item')
+    ) {
+      throw new ForbiddenException(
+        'No tienes permiso para anular productos enviados. Pídeselo al dueño del negocio.',
+      );
+    }
+
+    const order = await this.assertOpenOrder(orderId, ctx.tenantId);
+    const orderItem = order.items.find((i) => i.lineKey === lineKey);
+    if (!orderItem) {
+      throw new NotFoundException('Ese producto ya no está en la orden');
+    }
+    const qty = dto.qty;
+
+    const [tickets, paymentSplits] = await Promise.all([
+      this.prisma.kitchenTicket.findMany({
+        where: { orderId, tenantId: ctx.tenantId },
+        include: { items: true },
+        orderBy: { sentAt: 'desc' },
+      }),
+      this.prisma.paymentSplit.findMany({
+        where: { orderId, tenantId: ctx.tenantId },
+        include: { items: true },
+      }),
+    ]);
+
+    // Lo pagado se registra por producto (no por línea): lo que queda sin
+    // pagar de ese producto es lo único que se puede anular.
+    const paidQty = paymentSplits
+      .flatMap((ps) => ps.items)
+      .filter((si) => si.productId === orderItem.productId)
+      .reduce((sum, si) => sum + si.qty, 0);
+    const productQty = order.items
+      .filter((i) => i.productId === orderItem.productId)
+      .reduce((sum, i) => sum + i.qty, 0);
+    const unpaidQty = Math.max(0, productQty - paidQty);
+
+    // Unidades enviadas de esta línea que siguen sin llegar a la mesa.
+    const lineTicketItems = tickets.flatMap((t) =>
+      t.items
+        .filter((ti) => ti.lineKey === lineKey)
+        .map((ti) => ({
+          ticket: t,
+          ti,
+          open: t.status === 'SERVED' ? 0 : Math.max(0, ti.qty - ti.servedQty),
+        })),
+    );
+    const undeliveredQty = Math.min(
+      orderItem.sentQty,
+      lineTicketItems.reduce((sum, x) => sum + x.open, 0),
+    );
+
+    const cancellable = Math.min(undeliveredQty, unpaidQty);
+    if (qty > cancellable) {
+      const why =
+        undeliveredQty < qty
+          ? `solo ${undeliveredQty} sin entregar`
+          : `solo ${unpaidQty} sin pagar`;
+      throw new UnprocessableEntityException(
+        `No se pueden anular ${qty} de ${orderItem.name}: hay ${why}.`,
+      );
+    }
+
+    const restoreStock = dto.restoreStock !== false;
+    const byUserName = dto.byUserName ?? ctx.name ?? null;
+
+    // Insumos a devolver (misma conversión que sendToKitchen, al revés).
+    const movements: Prisma.StockMovementCreateManyInput[] = [];
+    const stockBalances = new Map<string, number>();
+    const ingredientById = new Map<string, any>();
+    if (restoreStock) {
+      const recipeLines = await this.prisma.recipeLine.findMany({
+        where: {
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          productId: orderItem.productId,
+        },
+        include: { ingredient: true },
+      });
+      for (const line of recipeLines) {
+        ingredientById.set(line.ingredientId, line.ingredient);
+        const usableRatio = 1 - line.ingredient.technicalWastePercentage / 100;
+        if (usableRatio <= 0) continue;
+        const net = convertUnitQuantity(
+          line.quantity * qty,
+          line.unit,
+          line.ingredient.recipeUnit,
+          line.ingredient,
+        );
+        const gross = convertUnitQuantity(
+          net / usableRatio,
+          line.ingredient.recipeUnit,
+          line.ingredient.purchaseUnit,
+          line.ingredient,
+        );
+        const previousStock =
+          stockBalances.get(line.ingredientId) ?? line.ingredient.currentStock;
+        const newStock = previousStock + gross;
+        stockBalances.set(line.ingredientId, newStock);
+        movements.push({
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          ingredientId: line.ingredientId,
+          type: 'CANCELLATION_RETURN',
+          quantity: gross,
+          previousStock,
+          newStock,
+          orderId,
+          notes: `Reversa por producto anulado (${orderItem.name})`,
+          createdBy: ctx.userId,
+          createdByName: byUserName,
+        });
+      }
+    }
+
+    const touchedTicketIds = new Set<string>();
+    const deletedTicketIds: string[] = [];
+
+    await this.prisma.$transaction(async (tx) => {
+      // 1) Bajar la comanda: del envío más reciente hacia atrás.
+      let left = qty;
+      for (const { ticket, ti, open } of lineTicketItems) {
+        if (left <= 0) break;
+        if (open <= 0) continue;
+        const take = Math.min(open, left);
+        left -= take;
+        touchedTicketIds.add(ticket.id);
+        const newQty = ti.qty - take;
+        if (newQty <= 0) {
+          await tx.kitchenTicketItem.delete({ where: { id: ti.id } });
+        } else {
+          await tx.kitchenTicketItem.update({
+            where: { id: ti.id },
+            data: { qty: newQty, servedQty: Math.min(ti.servedQty, newQty) },
+          });
+        }
+      }
+
+      // 2) Comandas que quedaron vacías se eliminan; las que quedaron con todo
+      //    entregado pasan a SERVED.
+      for (const ticketId of touchedTicketIds) {
+        const remaining = await tx.kitchenTicketItem.findMany({
+          where: { ticketId },
+        });
+        if (remaining.length === 0) {
+          await tx.kitchenTicket.delete({ where: { id: ticketId } });
+          deletedTicketIds.push(ticketId);
+          await tx.printJob.updateMany({
+            where: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              documentId: `KITCHEN-${ticketId}`,
+              status: 'QUEUED',
+            },
+            data: { status: 'FAILED', lastError: 'Producto anulado' },
+          });
+        } else if (remaining.every((r) => r.servedQty >= r.qty)) {
+          await tx.kitchenTicket.update({
+            where: { id: ticketId },
+            data: { status: 'SERVED', servedAt: new Date() },
+          });
+        }
+      }
+
+      // 3) Bajar la línea de la orden (no se cobra).
+      const newQty = orderItem.qty - qty;
+      if (newQty <= 0) {
+        await tx.orderItem.delete({ where: { id: orderItem.id } });
+      } else {
+        await tx.orderItem.update({
+          where: { id: orderItem.id },
+          data: { qty: newQty, sentQty: Math.max(0, orderItem.sentQty - qty) },
+        });
+      }
+
+      // 4) Devolver insumos.
+      if (movements.length > 0) {
+        await tx.stockMovement.createMany({ data: movements });
+      }
+      for (const [ingredientId, newStock] of stockBalances) {
+        const ingredient = ingredientById.get(ingredientId);
+        const usableRatio = 1 - ingredient.technicalWastePercentage / 100;
+        const netUsableQuantity =
+          convertUnitQuantity(
+            newStock,
+            ingredient.purchaseUnit,
+            ingredient.recipeUnit,
+            ingredient,
+          ) * usableRatio;
+        await tx.ingredient.update({
+          where: { id: ingredientId },
+          data: {
+            currentStock: newStock,
+            grossStockQuantity: newStock,
+            netUsableQuantity,
+            netUnitCost:
+              netUsableQuantity > 0
+                ? ingredient.totalPurchaseCost / netUsableQuantity
+                : 0,
+          },
+        });
+      }
+
+      // 5) Bitácora con motivo y quién lo anuló.
+      await this.orderEvents.recordMany(
+        [
+          {
+            tenantId: ctx.tenantId,
+            orderId,
+            actor: ctx,
+            type: OrderEventType.ITEM_REMOVED,
+            metadata: {
+              productId: orderItem.productId,
+              lineKey,
+              name: orderItem.name,
+              previousQty: orderItem.qty,
+              newQty: Math.max(0, newQty),
+              deltaQty: -qty,
+              reason: dto.reason.trim(),
+              cancelledAfterKitchen: true,
+              stockRestored: restoreStock,
+              byUserName,
+            },
+          },
+        ],
+        tx,
+      );
+    }, ORDER_TX_OPTIONS);
+
+    this.events.emit(TABLE_UPDATED, {
+      tenantId: ctx.tenantId,
+      branchId: ctx.branchId,
+      tableId: order.tableId,
+      reason: 'order-item-cancelled',
+    } satisfies TableUpdatedEvent);
+
+    for (const ticketId of touchedTicketIds) {
+      const deleted = deletedTicketIds.includes(ticketId);
+      const fresh = deleted
+        ? null
+        : await this.prisma.kitchenTicket.findUnique({
+            where: { id: ticketId },
+            include: { items: true },
+          });
+      const original = tickets.find((t) => t.id === ticketId)!;
+      const t = fresh ?? original;
+      this.events.emit(KITCHEN_TICKET_UPDATED, {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        ticket: {
+          id: t.id,
+          orderId,
+          tableId: order.tableId,
+          status: deleted ? 'CANCELLED' : t.status,
+          priority: t.priority,
+          sentAt: t.sentAt.getTime(),
+          readyAt: t.readyAt?.getTime() ?? null,
+          servedAt: t.servedAt?.getTime() ?? null,
+          items: t.items.map((i) => ({
+            id: i.id,
+            productId: i.productId,
+            name: i.name,
+            qty: i.qty,
+          })),
+        },
+      } satisfies KitchenTicketUpdatedEvent);
+    }
+
+    return this.findOne(ctx, orderId);
   }
 
   async requestPayment(ctx: TenantContext, id: string, dto: RegisterPaymentDto) {
