@@ -20,6 +20,7 @@ import {
 } from './billing-alert-rules';
 import {
   ACTIVATION_REQUEST_ALERT,
+  PAYMENT_PROOF_ALERT,
   PlatformPushMessage,
   VERTICAL_ADDED_ALERT,
   PushResult,
@@ -291,7 +292,19 @@ export class PlatformAlertsService implements OnModuleInit, OnModuleDestroy {
     const unread = await this.prisma.platformAlert.count({
       where: { readAt: null },
     });
+    const pendingProofs = new Set(
+      (
+        await this.prisma.platformPaymentProof.findMany({
+          where: { status: 'pending' },
+          select: { tenantId: true },
+          distinct: ['tenantId'],
+        })
+      ).map((row) => row.tenantId),
+    );
     const isOpen = (alert: (typeof alerts)[number]) => {
+      if (alert.type === PAYMENT_PROOF_ALERT) {
+        return pendingProofs.has(alert.tenantId);
+      }
       if (alert.type === ACTIVATION_REQUEST_ALERT) {
         return locked.get(alert.tenantId) ?? true;
       }

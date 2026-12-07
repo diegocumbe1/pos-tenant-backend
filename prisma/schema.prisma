@@ -38,6 +38,19 @@ model Tenant {
   updatedAt            DateTime              @updatedAt
   deletedAt            DateTime?
 
+  /// Demo de la landing: negocio sandbox de un visitante. NULL en todo negocio real.
+  /// Vence a las 48 h y una tarea lo borra (ver src/demo).
+  demoExpiresAt        DateTime?
+  /// Plantilla con que se sembró: restaurant | agenda-services | agenda-resources | agenda-fitness | retail
+  demoTemplate         String?
+  /// Hash (sha256 + sal) de la IP que lo creó: tope por IP sin guardar la IP.
+  demoIpHash           String?
+  /// Correo que el visitante dejó (opcional) y cuándo: lead para el super-admin.
+  demoLeadEmail        String?
+  demoLeadAt           DateTime?
+  /// Última petición del visitante: separa "entró" de "la usó".
+  demoLastSeenAt       DateTime?
+
   users                    User[]
   /// Personas cuyo negocio principal es otro y que también entran a este.
   extraMembers             UserTenantMembership[]
@@ -94,6 +107,7 @@ model Tenant {
   @@index([verticalId])
   @@index([planId])
   @@index([billingGroupId])
+  @@index([demoExpiresAt])
   @@map("tenants")
 }
 
@@ -2138,16 +2152,16 @@ model AuditLog {
 // ─── Bitácora de la orden (línea de tiempo) ───────────────────────────────────
 
 model OrderEvent {
-  id       String         @id @default(cuid())
-  tenantId String
-  tenant   Tenant         @relation(fields: [tenantId], references: [id])
-  orderId  String
-  order    Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  type     OrderEventType
-  at       DateTime       @default(now())
-  ticketId String? // KitchenTicket relacionado, si aplica
-  note     String?
-  metadata Json?
+  id        String         @id @default(cuid())
+  tenantId  String
+  tenant    Tenant         @relation(fields: [tenantId], references: [id])
+  orderId   String
+  order     Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  type      OrderEventType
+  at        DateTime       @default(now())
+  ticketId  String? // KitchenTicket relacionado, si aplica
+  note      String?
+  metadata  Json?
   // Quién hizo la acción (mesero, cajero, dueño o administrador). El nombre y el rol se
   // guardan congelados: el historial no cambia si luego renombran o borran al usuario.
   // null = evento anterior a este registro, o hecho por el sistema.
@@ -2638,7 +2652,7 @@ model SubscriptionPayment {
 
   // Enlace público del comprobante (`/comprobante/<token>`). Aleatorio, 144 bits;
   // NULL hasta que se genera (los pagos viejos lo piden a demanda).
-  receiptToken    String?       @unique
+  receiptToken String? @unique
 
   // Plan pagado en cuotas (p. ej. anual en 2 pagos). Todo NULL = pago único.
   // Es una FOTO congelada al registrar: el saldo del comprobante que ya se le
@@ -2664,10 +2678,10 @@ model SubscriptionPayment {
   //   tariffDiscountBps → descuento por anticipo de la tabla (1700 = 17%)
   //   tariffTableTotal  → lo que la tabla cobraba por ese plan completo
   // El descuento ADICIONAL (si lo hubo) = tariffTableTotal - lo acordado.
-  tariffTermMonths   Int?
-  tariffListMonthly  Int?
-  tariffDiscountBps  Int?
-  tariffTableTotal   Int?
+  tariffTermMonths  Int?
+  tariffListMonthly Int?
+  tariffDiscountBps Int?
+  tariffTableTotal  Int?
 
   // Trazabilidad INTERNA del cobro (solo superadmin; el comprobante público no la
   // muestra y no cambia nada del cliente). `paidAt` es cuándo pagó el cliente;
@@ -3682,6 +3696,7 @@ model RetailProductVariant {
   saleItems             RetailSaleItem[]
   deliveries            RetailSaleDelivery[]
   retailSaleReturnItems RetailSaleReturnItem[]
+  paymentAllocations    RetailSalePaymentAllocation[]
   balances              RetailStockBalance[]
   lots                  RetailStockLot[]
 
@@ -4624,6 +4639,10 @@ model RetailSalePayment {
   /// pago de $66.000" en el recibo y no dos cobros sueltos que coincidieron.
   groupId String?
 
+  /// A qué productos fue este abono, cuando el negocio lo dijo. Opcional: sin
+  /// filas, el abono se reparte en proporción entre lo que se debe.
+  allocations RetailSalePaymentAllocation[]
+
   createdAt DateTime @default(now())
 
   @@index([tenantId, branchId, paidAt])
@@ -4635,6 +4654,39 @@ model RetailSalePayment {
   @@index([saleId])
   @@index([groupId])
   @@map("retail_sale_payments")
+}
+
+/**
+ * Qué productos pagó un abono, cuando el negocio lo dijo.
+ * EL CASO. La clienta debe 160.000 y manda 20.000 "por el kit y una mantequilla
+ * mini". Sin esto el abono se reparte en proporción entre todas las líneas y el
+ * estado de cuenta no puede decir que el kit ya quedó pagado.
+ * ES DINERO, NO UNIDADES: pagar una de dos velas son 20.000 asignados a esa
+ * línea. LO ASIGNADO MANDA; lo que el abono no asignó se reparte en proporción
+ * entre lo que quede por pagar (ver retail-payment-allocation.ts). Un abono
+ * anulado deja de contar y su asignación con él. Si la corrección de la venta
+ * quita la línea, la fila se va en cascada y esa plata vuelve a la proporción.
+ */
+model RetailSalePaymentAllocation {
+  id       String @id @default(cuid())
+  tenantId String
+
+  paymentId String
+  payment   RetailSalePayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  saleItemId String
+  saleItem   RetailSaleItem @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+
+  amountCOP Int
+
+  createdAt              DateTime              @default(now())
+  retailProductVariant   RetailProductVariant? @relation(fields: [retailProductVariantId], references: [id])
+  retailProductVariantId String?
+
+  @@unique([paymentId, saleItemId])
+  @@index([saleItemId])
+  @@index([tenantId])
+  @@map("retail_sale_payment_allocations")
 }
 
 /**
@@ -4861,8 +4913,9 @@ model RetailSaleItem {
   // producto que no vence. Ver `LotAllocation` en retail-stock-lots.ts.
   lotAllocations Json?
 
-  deliveries            RetailSaleDelivery[]
-  retailSaleReturnItems RetailSaleReturnItem[]
+  deliveries                   RetailSaleDelivery[]
+  retailSaleReturnItems        RetailSaleReturnItem[]
+  retailSalePaymentAllocations RetailSalePaymentAllocation[]
 
   @@index([saleId])
   @@index([productId])

@@ -7,6 +7,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -31,6 +32,7 @@ import {
   CreateRetailSalePaymentDto,
   DeliverRetailSaleDto,
   PayRetailSaleDto,
+  SetPaymentAllocationsDto,
   UpdateRetailSaleCustomerDto,
   UpdateRetailSaleDateDto,
   UpdateRetailSaleItemsDto,
@@ -189,6 +191,37 @@ export class RetailSalesController {
       parsePaymentMethod(paymentMethod),
       locationId || undefined,
     );
+  }
+
+  /**
+   * Lo cobrado y lo que se debe POR PRODUCTO: cada abono repartido entre las
+   * líneas (lo asignado manda, el resto en proporción). Va antes de `:id`.
+   */
+  @Get('product-collections')
+  @RequirePermissions('retail:sales:read')
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({ name: 'productId', required: false })
+  productCollections(
+    @CurrentTenant() ctx: TenantContext,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('search') search?: string,
+    @Query('productId') productId?: string,
+    @Query('saleType') saleType?: string,
+    @Query('locationId') locationId?: string,
+    @Query('paymentMethod') paymentMethod?: string,
+  ) {
+    return this.sales.getProductCollections(ctx, {
+      from: from || undefined,
+      to: to || undefined,
+      search: search?.trim() || undefined,
+      productId: productId || undefined,
+      saleType: parseSaleType(saleType),
+      locationId: locationId || undefined,
+      paymentMethod: parsePaymentMethod(paymentMethod),
+    });
   }
 
   /**
@@ -352,6 +385,21 @@ export class RetailSalesController {
     @Body() dto: CreateRetailSalePaymentDto,
   ) {
     return this.sales.addPayment(ctx, id, dto);
+  }
+
+  /**
+   * Dice a qué productos fue un abono ya registrado. No mueve plata: es
+   * trabajo de mostrador, igual que abonar.
+   */
+  @Put(':id/payments/:paymentId/allocations')
+  @RequirePermissions('retail:sales:write')
+  setPaymentAllocations(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() dto: SetPaymentAllocationsDto,
+  ) {
+    return this.sales.setPaymentAllocations(ctx, id, paymentId, dto);
   }
 
   /**

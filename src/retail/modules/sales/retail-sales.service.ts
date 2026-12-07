@@ -44,7 +44,9 @@ import {
   CreateRetailSaleNoteDto,
   CreateRetailSalePaymentDto,
   DeliverRetailSaleDto,
+  PaymentAllocationDto,
   PayRetailSaleDto,
+  SetPaymentAllocationsDto,
   UpdateRetailSaleCustomerDto,
   UpdateRetailSaleDateDto,
   UpdateRetailSaleItemsDto,
@@ -52,6 +54,11 @@ import {
   VoidRetailSaleDto,
   VoidRetailSaleReturnDto,
 } from './dto/retail-sale.dto';
+import {
+  AllocationSale,
+  splitSalePayments,
+  validateAllocations,
+} from '../../shared/retail-payment-allocation';
 import {
   CAPTURE_CHANNEL_LABEL,
   CaptureOrigin,
@@ -159,7 +166,13 @@ const SALE_INCLUDE = {
   // cobros necesita decir "abonó 50.000, faltan 250.000" en cada tarjeta, y son
   // pocas filas por venta. Los anulados VIENEN TAMBIÉN —el histórico no se
   // filtra— y la pantalla los muestra tachados.
-  payments: { orderBy: { paidAt: 'asc' as const } },
+  // Con sus asignaciones a productos: de ahí sale lo pagado por línea.
+  payments: {
+    orderBy: [{ paidAt: 'asc' as const }, { id: 'asc' as const }],
+    include: {
+      allocations: { select: { saleItemId: true, amountCOP: true } },
+    },
+  },
   // QUÉ AROMA SE ENTREGÓ DE CADA LÍNEA.
   //
   // En una venta con entrega pendiente el cliente compra "11 unidades" y de
@@ -772,6 +785,215 @@ export class RetailSalesService {
         count: returns.length,
         revenueImpactCOP: returnsRevenueCOP,
       },
+    };
+  }
+
+  /**
+   * LO COBRADO Y LO QUE SE DEBE, POR PRODUCTO.
+   *
+   * Responde "de la mantequilla, cuánto me ha entrado y cuánto me deben" sin
+   * contar el resto de la venta. Cada abono se reparte entre las líneas con la
+   * misma regla del estado de cuenta (lo asignado manda, el resto en
+   * proporción; ver retail-payment-allocation.ts), y solo se suman las líneas
+   * que coinciden con la búsqueda. Si una venta coincide por código o cliente y
+   * ninguna línea menciona el término, cuenta la venta entera: ahí se buscó la
+   * venta, no un producto.
+   *
+   * DOS BASES, LAS MISMAS DE LA PANTALLA:
+   * - COBRADO es base caja: abonos cuyo `settledAt` cae en el rango. Es lo que
+   *   se compara contra la caja.
+   * - VENDIDO y POR COBRAR miran las ventas VENDIDAS en el rango, igual que
+   *   `pendingPayment` del resumen.
+   * Sin rango, todo el histórico. Todo es mercancía: el flete no es producto.
+   */
+  async getProductCollections(
+    ctx: TenantContext,
+    filters: {
+      from?: string;
+      to?: string;
+      search?: string;
+      productId?: string;
+      saleType?: RetailSaleType;
+      locationId?: string;
+      paymentMethod?: RetailPaymentMethod;
+    },
+  ) {
+    await this.tenantHelper.assertRetailTenant(ctx.tenantId);
+    const term = normalizeTerm(filters.search);
+    const ranged = Boolean(filters.from || filters.to);
+    const sales = await this.prisma.retailSale.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        status: 'COMPLETED',
+        ...(filters.saleType ? { saleType: filters.saleType } : {}),
+        ...locationWhere(filters.locationId),
+        AND: [
+          this.searchWhere(filters.search),
+          filters.productId
+            ? { items: { some: { productId: filters.productId } } }
+            : {},
+          ranged
+            ? {
+                OR: [
+                  this.soldAtRange(filters.from, filters.to),
+                  {
+                    payments: {
+                      some: {
+                        voidedAt: null,
+                        ...this.settledAtRange(filters.from, filters.to),
+                      },
+                    },
+                  },
+                ],
+              }
+            : {},
+        ],
+      },
+      select: {
+        id: true,
+        soldAt: true,
+        totalCOP: true,
+        discountCOP: true,
+        shippingCOP: true,
+        items: {
+          select: {
+            id: true,
+            productId: true,
+            name: true,
+            variantLabel: true,
+            sku: true,
+            quantity: true,
+            totalCOP: true,
+            unitCostCOP: true,
+          },
+        },
+        payments: {
+          where: { voidedAt: null },
+          orderBy: [{ paidAt: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true,
+            amountCOP: true,
+            method: true,
+            settledAt: true,
+            voidedAt: true,
+            allocations: { select: { saleItemId: true, amountCOP: true } },
+          },
+        },
+      },
+      take: 5000,
+    });
+
+    const fromDate = filters.from ? new Date(filters.from) : null;
+    const toDate = filters.to ? new Date(filters.to) : null;
+    const inRange = (date: Date | null) =>
+      date !== null &&
+      (!fromDate || date >= fromDate) &&
+      (!toDate || date <= toDate);
+
+    type Row = {
+      key: string;
+      productId: string | null;
+      name: string;
+      units: number;
+      soldCOP: number;
+      collectedCOP: number;
+      costCOP: number;
+      pendingCOP: number;
+      byPaymentMethod: Partial<Record<RetailPaymentMethod, number>>;
+    };
+    const rows = new Map<string, Row>();
+    const totals = {
+      soldCOP: 0,
+      units: 0,
+      collectedCOP: 0,
+      costCOP: 0,
+      pendingCOP: 0,
+      pendingSalesCount: 0,
+      collectedSalesCount: 0,
+      byPaymentMethod: {} as Partial<Record<RetailPaymentMethod, number>>,
+    };
+
+    for (const sale of sales) {
+      const matching = sale.items.filter((item) => {
+        if (filters.productId && item.productId !== filters.productId) return false;
+        if (!term) return true;
+        return normalizeTerm(
+          `${item.name} ${item.variantLabel ?? ''} ${item.sku ?? ''}`,
+        ).includes(term);
+      });
+      // Coincidió por código o cliente: la venta entera.
+      const lines =
+        matching.length || filters.productId ? matching : sale.items;
+      if (!lines.length) continue;
+
+      const split = splitSalePayments(toAllocationSale(sale));
+      const soldInRange = !ranged || inRange(sale.soldAt);
+      let salePending = 0;
+      let saleCollected = 0;
+
+      for (const item of lines) {
+        const line = split.lines.get(item.id);
+        if (!line) continue;
+        const key = item.productId || item.name;
+        const row =
+          rows.get(key) ??
+          ({
+            key,
+            productId: item.productId ?? null,
+            name: item.name,
+            units: 0,
+            soldCOP: 0,
+            collectedCOP: 0,
+            costCOP: 0,
+            pendingCOP: 0,
+            byPaymentMethod: {},
+          } as Row);
+        rows.set(key, row);
+
+        if (soldInRange) {
+          row.units += item.quantity;
+          row.soldCOP += line.netCOP;
+          row.pendingCOP += line.balanceCOP;
+          totals.units += item.quantity;
+          totals.soldCOP += line.netCOP;
+          totals.pendingCOP += line.balanceCOP;
+          salePending += line.balanceCOP;
+        }
+
+        const lineCost = item.unitCostCOP * item.quantity;
+        for (const payment of sale.payments) {
+          if (!inRange(payment.settledAt) && ranged) continue;
+          if (!ranged && !payment.settledAt) continue;
+          const amount = split.byPayment.get(payment.id)?.get(item.id) ?? 0;
+          if (amount <= 0) continue;
+          row.byPaymentMethod[payment.method] =
+            (row.byPaymentMethod[payment.method] ?? 0) + amount;
+          totals.byPaymentMethod[payment.method] =
+            (totals.byPaymentMethod[payment.method] ?? 0) + amount;
+          if (filters.paymentMethod && payment.method !== filters.paymentMethod) {
+            continue;
+          }
+          const cost =
+            line.netCOP > 0 ? Math.round((lineCost * amount) / line.netCOP) : 0;
+          row.collectedCOP += amount;
+          row.costCOP += cost;
+          totals.collectedCOP += amount;
+          totals.costCOP += cost;
+          saleCollected += amount;
+        }
+      }
+      if (salePending > 0) totals.pendingSalesCount += 1;
+      if (saleCollected > 0) totals.collectedSalesCount += 1;
+    }
+
+    return {
+      ...totals,
+      profitCOP: totals.collectedCOP - totals.costCOP,
+      rows: [...rows.values()]
+        .filter((row) => row.soldCOP || row.collectedCOP || row.pendingCOP)
+        .map((row) => ({ ...row, profitCOP: row.collectedCOP - row.costCOP }))
+        .sort((a, b) => b.collectedCOP - a.collectedCOP || b.soldCOP - a.soldCOP),
     };
   }
 
@@ -1650,6 +1872,12 @@ export class RetailSalesService {
     const paidAt = this.resolveSoldAt(dto.paidAt);
 
     await this.prisma.$transaction(async (tx) => {
+      const allocations = await this.checkAllocations(
+        tx,
+        id,
+        dto.amountCOP,
+        dto.allocations,
+      );
       // La comisión se congela sobre EL ABONO, no sobre el total de la venta:
       // si el cliente financia 800.000 de una venta de 1.200.000, el
       // financiador solo cobra comisión por lo que prestó.
@@ -1678,6 +1906,17 @@ export class RetailSalesService {
           userId: ctx.userId,
           userName: ctx.name,
           cashSessionId: dto.cashSessionId,
+          ...(allocations.length
+            ? {
+                allocations: {
+                  create: allocations.map((row) => ({
+                    tenantId: ctx.tenantId,
+                    saleItemId: row.saleItemId,
+                    amountCOP: row.amountCOP,
+                  })),
+                },
+              }
+            : {}),
         },
       });
 
@@ -1703,18 +1942,134 @@ export class RetailSalesService {
           : complete
             ? `Cobro completo de ${formatCOP(dto.amountCOP)} (${PAYMENT_METHOD_LABEL[method]})`
             : `Abono de ${formatCOP(dto.amountCOP)} (${PAYMENT_METHOD_LABEL[method]}) · quedan ${formatCOP(totalCOP - paidCOP)}`,
-        note: dto.note,
+        note: [allocationSummary(allocations), dto.note].filter(Boolean).join(' · ') || undefined,
         detail: {
           amountCOP: dto.amountCOP,
           method,
           paidCOP,
           balanceCOP: totalCOP - paidCOP,
+          ...(allocations.length ? { allocations: allocationDetail(allocations) } : {}),
         },
         occurredAt: paidAt,
       });
     }, this.txOptions);
 
     return this.getSale(ctx, id);
+  }
+
+  /**
+   * Dice a qué productos fue un abono YA registrado.
+   *
+   * EL CASO. Se abonaron 20.000 y la nota dice "kit + mantequilla mini", pero
+   * nadie lo marcó al registrar. No mueve plata ni fechas: solo cambia cómo se
+   * reparte ese abono entre las líneas. Vacío lo devuelve a la proporción.
+   */
+  async setPaymentAllocations(
+    ctx: TenantContext,
+    id: string,
+    paymentId: string,
+    dto: SetPaymentAllocationsDto,
+  ) {
+    await this.tenantHelper.assertScopedRecord('retailSale', ctx, id, 'Sale');
+    const payment = await this.prisma.retailSalePayment.findFirst({
+      where: { id: paymentId, saleId: id, tenantId: ctx.tenantId },
+      select: { id: true, amountCOP: true, voidedAt: true, paidAt: true },
+    });
+    if (!payment) throw new BadRequestException('Ese abono no es de esta venta');
+    if (payment.voidedAt) {
+      throw new BadRequestException('Ese abono está anulado: no pagó nada');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const allocations = await this.checkAllocations(
+        tx,
+        id,
+        payment.amountCOP,
+        dto.allocations,
+        undefined,
+        paymentId,
+      );
+      await tx.retailSalePaymentAllocation.deleteMany({ where: { paymentId } });
+      if (allocations.length) {
+        await tx.retailSalePaymentAllocation.createMany({
+          data: allocations.map((row) => ({
+            tenantId: ctx.tenantId,
+            paymentId,
+            saleItemId: row.saleItemId,
+            amountCOP: row.amountCOP,
+          })),
+        });
+      }
+      await this.logSaleEvent(tx, ctx, id, {
+        kind: 'NOTE',
+        summary: allocations.length
+          ? `El abono de ${formatCOP(payment.amountCOP)} pagó: ${allocationSummary(allocations)}`
+          : `El abono de ${formatCOP(payment.amountCOP)} vuelve a repartirse en proporción`,
+        detail: {
+          paymentId,
+          amountCOP: payment.amountCOP,
+          allocations: allocationDetail(allocations),
+        },
+      });
+    }, this.txOptions);
+
+    return this.getSale(ctx, id);
+  }
+
+  /**
+   * Valida y normaliza lo que se quiere asignar a un abono de esta venta.
+   * Devuelve las filas con el nombre del producto, listas para guardar y para
+   * escribir en el histórico. `excludePaymentId` = el abono que se reasigna.
+   */
+  private async checkAllocations(
+    tx: Prisma.TransactionClient,
+    saleId: string,
+    amountCOP: number,
+    rows: PaymentAllocationDto[] | undefined,
+    saleCode?: string,
+    excludePaymentId?: string,
+  ): Promise<CheckedAllocation[]> {
+    if (!rows?.length) return [];
+    const sale = await tx.retailSale.findUniqueOrThrow({
+      where: { id: saleId },
+      select: {
+        totalCOP: true,
+        discountCOP: true,
+        shippingCOP: true,
+        items: {
+          select: { id: true, totalCOP: true, name: true, variantLabel: true, quantity: true },
+        },
+        payments: {
+          where: { voidedAt: null },
+          select: {
+            id: true,
+            amountCOP: true,
+            allocations: { select: { saleItemId: true, amountCOP: true } },
+          },
+        },
+      },
+    });
+    const names = new Map(
+      sale.items.map((item) => [
+        item.id,
+        `${item.quantity} × ${item.name}${item.variantLabel ? ` (${item.variantLabel})` : ''}`,
+      ]),
+    );
+    const error = validateAllocations({
+      sale,
+      others: sale.payments.filter((p) => p.id !== excludePaymentId),
+      amountCOP,
+      allocations: rows,
+      itemName: (itemId) => names.get(itemId) ?? 'Ese producto',
+    });
+    if (error) {
+      throw new BadRequestException(saleCode ? `${saleCode}: ${error}` : error);
+    }
+    return rows.map((row) => ({
+      saleItemId: row.saleItemId,
+      amountCOP: row.amountCOP,
+      label: names.get(row.saleItemId) ?? '',
+    }));
   }
 
   /**
@@ -1818,6 +2173,7 @@ export class RetailSalesService {
       amountCOP: balanceCOP,
       paymentMethod: dto.paymentMethod,
       note: dto.note,
+      allocations: dto.allocations,
     });
   }
 
@@ -3054,7 +3410,11 @@ export class RetailSalesService {
       }
 
       let pending = dto.amountCOP;
-      const applied: { code: string; amountCOP: number }[] = [];
+      const applied: {
+        code: string;
+        amountCOP: number;
+        allocations: CheckedAllocation[];
+      }[] = [];
 
       for (const { row, sale } of ordered) {
         const balance = Math.max(balanceOf(sale), 0);
@@ -3067,6 +3427,13 @@ export class RetailSalesService {
             `${sale.code} debe ${formatCOP(balance)} y se le están imputando ${formatCOP(amountCOP)}`,
           );
         }
+        const allocations = await this.checkAllocations(
+          tx,
+          sale.id,
+          amountCOP,
+          row.allocations,
+          sale.code,
+        );
 
         await tx.retailSalePayment.create({
           data: {
@@ -3082,12 +3449,23 @@ export class RetailSalesService {
             userName: ctx.name,
             cashSessionId: dto.cashSessionId,
             groupId,
+            ...(allocations.length
+              ? {
+                  allocations: {
+                    create: allocations.map((line) => ({
+                      tenantId: ctx.tenantId,
+                      saleItemId: line.saleItemId,
+                      amountCOP: line.amountCOP,
+                    })),
+                  },
+                }
+              : {}),
           },
         });
         await this.syncSalePayment(tx, sale.id);
 
         pending -= amountCOP;
-        applied.push({ code: sale.code, amountCOP });
+        applied.push({ code: sale.code, amountCOP, allocations });
       }
 
       const codes = applied.map((row) => row.code).join(', ');
@@ -3099,13 +3477,22 @@ export class RetailSalesService {
           summary:
             `Abono de ${formatCOP(mine.amountCOP)} (${PAYMENT_METHOD_LABEL[dto.method]}) ` +
             `dentro de un pago único de ${formatCOP(dto.amountCOP)} por ${codes}`,
-          note: dto.note,
+          note:
+            [allocationSummary(mine.allocations), dto.note]
+              .filter(Boolean)
+              .join(' · ') || undefined,
           detail: {
             groupId,
             amountCOP: mine.amountCOP,
             groupAmountCOP: dto.amountCOP,
             method: dto.method,
-            sales: applied,
+            sales: applied.map((row) => ({
+              code: row.code,
+              amountCOP: row.amountCOP,
+            })),
+            ...(mine.allocations.length
+              ? { allocations: allocationDetail(mine.allocations) }
+              : {}),
           },
           occurredAt: paidAt,
         });
@@ -3768,6 +4155,9 @@ export class RetailSalesService {
   }
 
   private toSaleDto(sale: SaleWithItems) {
+    // Lo pagado por línea: lo asignado a mano manda, el resto en proporción.
+    const live = sale.payments.filter((payment) => !payment.voidedAt);
+    const split = splitSalePayments(toAllocationSale(sale));
     return {
       id: sale.id,
       code: sale.code,
@@ -3825,6 +4215,17 @@ export class RetailSalesService {
         userName: payment.userName,
         voidedAt: payment.voidedAt,
         voidedReason: payment.voidedReason,
+        /** Lo que el negocio dijo que pagó (vacío = sin asignar). */
+        allocations: payment.allocations.map((row) => ({
+          saleItemId: row.saleItemId,
+          amountCOP: row.amountCOP,
+        })),
+        /** Cómo quedó repartido de verdad entre las líneas (asignado + proporción). */
+        appliedTo: payment.voidedAt
+          ? []
+          : [...(split.byPayment.get(payment.id) ?? new Map<string, number>())]
+              .filter(([, amount]) => amount > 0)
+              .map(([saleItemId, amountCOP]) => ({ saleItemId, amountCOP })),
       })),
       costCOP: sale.costCOP,
       // El flete no es margen: lo que se cobra por él se va en pagar la guía.
@@ -3885,6 +4286,15 @@ export class RetailSalesService {
         locationName:
           (item as { location?: { name: string } | null }).location?.name ??
           null,
+        /** Mercancía de la línea: su total con su parte del descuento de la venta. */
+        netCOP: split.lines.get(item.id)?.netCOP ?? item.totalCOP,
+        /** Lo pagado de esta línea (asignado + proporción). */
+        paidCOP: split.lines.get(item.id)?.paidCOP ?? 0,
+        /** De lo pagado, cuánto se asignó a mano. */
+        allocatedCOP: split.lines.get(item.id)?.allocatedCOP ?? 0,
+        balanceCOP:
+          split.lines.get(item.id)?.balanceCOP ??
+          (live.length ? 0 : item.totalCOP),
       })),
     };
   }
@@ -3895,4 +4305,61 @@ export class RetailSalesService {
 /** Ventas con al menos una línea que salió de esa bodega. Vacío = todas. */
 function locationWhere(locationId?: string): Prisma.RetailSaleWhereInput {
   return locationId ? { items: { some: { locationId } } } : {};
+}
+
+/** Una asignación ya validada, con el nombre de la línea para el histórico. */
+interface CheckedAllocation {
+  saleItemId: string;
+  amountCOP: number;
+  label: string;
+}
+
+/** "kit perfume + splash (15.000), 1 × Mantequillas Mini (5.000)". */
+function allocationSummary(rows: CheckedAllocation[]): string {
+  return rows.map((row) => `${row.label} (${formatCOP(row.amountCOP)})`).join(', ');
+}
+
+function allocationDetail(rows: CheckedAllocation[]) {
+  return rows.map((row) => ({
+    saleItemId: row.saleItemId,
+    amountCOP: row.amountCOP,
+    label: row.label,
+  }));
+}
+
+/** La venta en la forma que pide el reparto: solo abonos vigentes, en orden. */
+export function toAllocationSale(sale: {
+  totalCOP: number;
+  discountCOP: number;
+  shippingCOP: number;
+  items: Array<{ id: string; totalCOP: number }>;
+  payments: Array<{
+    id: string;
+    amountCOP: number;
+    voidedAt: Date | null;
+    allocations: Array<{ saleItemId: string; amountCOP: number }>;
+  }>;
+}): AllocationSale {
+  return {
+    totalCOP: sale.totalCOP,
+    discountCOP: sale.discountCOP,
+    shippingCOP: sale.shippingCOP,
+    items: sale.items.map((item) => ({ id: item.id, totalCOP: item.totalCOP })),
+    payments: sale.payments
+      .filter((payment) => !payment.voidedAt)
+      .map((payment) => ({
+        id: payment.id,
+        amountCOP: payment.amountCOP,
+        allocations: payment.allocations,
+      })),
+  };
+}
+
+/** Minúsculas y sin tildes, para comparar nombres como lo hace la pantalla. */
+function normalizeTerm(value?: string | null): string {
+  return (value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 }

@@ -8,6 +8,12 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import * as jwt from 'jsonwebtoken';
+import {
+  assertDemoTenantAlive,
+  isDemoSandboxEnabled,
+  isDemoToken,
+  verifyDemoToken,
+} from '../demo/demo-auth';
 import { Server, Socket } from 'socket.io';
 import { corsOrigins } from '../common/cors-origins';
 import { PrismaService } from '../prisma/prisma.service';
@@ -60,10 +66,19 @@ export class RealtimeGateway
       const token = this.extractToken(client);
       if (!token) throw new Error('Missing token');
 
-      const secret = this.config.getOrThrow<string>('SUPABASE_JWT_SECRET');
-      const payload = jwt.verify(token, secret, {
-        audience: 'authenticated',
-      }) as SupabaseJwtPayload;
+      let payload: SupabaseJwtPayload;
+      if (isDemoToken(token)) {
+        // Demo de la landing: token propio de Lynko, solo para un negocio demo vivo.
+        if (!isDemoSandboxEnabled()) throw new Error('Demo no disponible');
+        const demo = await verifyDemoToken(token);
+        await assertDemoTenantAlive(this.prisma, demo.tenantId);
+        payload = { sub: demo.sub } as SupabaseJwtPayload;
+      } else {
+        const secret = this.config.getOrThrow<string>('SUPABASE_JWT_SECRET');
+        payload = jwt.verify(token, secret, {
+          audience: 'authenticated',
+        }) as SupabaseJwtPayload;
+      }
 
       if (!payload.sub) throw new Error('Invalid token: missing sub');
 

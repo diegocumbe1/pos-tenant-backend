@@ -62,6 +62,7 @@ function build(
       count: jest.fn(async () => alerts.length),
     },
     user: { findMany: jest.fn().mockResolvedValue([{ id: 'admin' }]) },
+    platformPaymentProof: { findMany: jest.fn().mockResolvedValue([]) },
     platformPushSubscription: {
       findMany: jest
         .fn()

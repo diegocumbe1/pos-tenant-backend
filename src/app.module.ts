@@ -21,12 +21,14 @@ import { PlatformModule } from './platform/platform.module';
 import { CatalogModule } from './catalog/catalog.module';
 import { PlatformMessagingModule } from './platform-messaging/platform-messaging.module';
 import { PlatformGatewayModule } from './platform-gateway/platform-gateway.module';
+import { PaymentProofsModule } from './platform-payment-proofs/payment-proofs.module';
 import { StaffCompensationModule } from './staff-compensation/staff-compensation.module';
 import { LoggingInterceptor } from './monitoring/logging.interceptor';
 import { RequestMetricsMiddleware } from './monitoring/request-metrics.middleware';
 import { AlexaModule } from './integrations/alexa/alexa.module';
 import { QrModule } from './qr/qr.module';
 import { AssistantModule } from './assistant/assistant.module';
+import { DemoModule } from './demo/demo.module';
 
 @Module({
   imports: [
@@ -42,6 +44,7 @@ import { AssistantModule } from './assistant/assistant.module';
     SupabaseModule,
     AuthModule,
     AdminModule,
+    DemoModule,
     TenantAdminModule,
     RestaurantModule,
     RealtimeModule,
@@ -56,6 +59,7 @@ import { AssistantModule } from './assistant/assistant.module';
     QrModule,
     PlatformMessagingModule,
     PlatformGatewayModule,
+    PaymentProofsModule,
     StaffCompensationModule,
     AlexaModule,
     // Explícito aunque Alexa ya lo arrastre: el agente de WhatsApp escucha

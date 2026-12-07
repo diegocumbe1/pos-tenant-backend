@@ -298,6 +298,33 @@ export class UpdateRetailSaleDateDto {
 }
 
 /**
+ * Qué producto pagó un abono. Opcional en todo abono: sin esto el abono se
+ * reparte en proporción entre lo que se debe. Es dinero, no unidades.
+ */
+export class PaymentAllocationDto {
+  @ApiProperty({ example: 'item_xxx', description: 'Línea de la venta' })
+  @IsString()
+  saleItemId!: string;
+
+  @ApiProperty({ example: 15000 })
+  @IsInt()
+  @Min(1)
+  amountCOP!: number;
+}
+
+/** Dice a qué productos fue un abono ya registrado. No mueve plata. */
+export class SetPaymentAllocationsDto {
+  @ApiProperty({
+    type: [PaymentAllocationDto],
+    description: 'Cómo queda. Vacío = sin asignar (vuelve a la proporción).',
+  })
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PaymentAllocationDto)
+  allocations!: PaymentAllocationDto[];
+}
+
+/**
  * Registra un abono: plata que entró por una venta.
  *
  * EL CASO. El cliente manda 50.000 de un pedido de 300.000 y el resto después.
@@ -366,6 +393,17 @@ export class CreateRetailSalePaymentDto {
   @IsOptional()
   @IsString()
   cashSessionId?: string;
+
+  @ApiPropertyOptional({
+    type: [PaymentAllocationDto],
+    description:
+      'Qué productos paga. Opcional: sin esto se reparte en proporción.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PaymentAllocationDto)
+  allocations?: PaymentAllocationDto[];
 }
 
 /**
@@ -500,6 +538,17 @@ export class PayRetailSaleDto {
   @IsString()
   @MaxLength(300)
   note?: string;
+
+  @ApiPropertyOptional({
+    type: [PaymentAllocationDto],
+    description:
+      'Qué productos paga. Opcional: sin esto se reparte en proporción.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PaymentAllocationDto)
+  allocations?: PaymentAllocationDto[];
 }
 
 export class VoidRetailSaleDto {
@@ -659,6 +708,17 @@ export class GroupPaymentSaleDto {
   @IsInt()
   @Min(1)
   amountCOP?: number;
+
+  @ApiPropertyOptional({
+    type: [PaymentAllocationDto],
+    description:
+      'Qué productos paga. Opcional: sin esto se reparte en proporción.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PaymentAllocationDto)
+  allocations?: PaymentAllocationDto[];
 }
 
 export class CreateGroupPaymentDto {

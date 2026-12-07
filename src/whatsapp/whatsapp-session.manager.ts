@@ -71,6 +71,19 @@ export interface WhatsAppMessageEvent {
   fromMe: boolean;
   /** 'chat', 'image', 'audio'… Solo se sabe responder texto. */
   type: string;
+  /** Id del mensaje en WhatsApp, para no procesar dos veces el mismo. */
+  messageId?: string;
+  hasMedia?: boolean;
+  /**
+   * Descarga el adjunto (imagen, PDF…) en base64. Solo existe si el mensaje
+   * trae uno. Es una función y no el archivo para que nadie pague la descarga
+   * de cada foto que pasa por la sesión, solo quien de verdad la necesita.
+   */
+  downloadMedia?: () => Promise<{
+    mimetype: string;
+    data: string;
+    filename?: string | null;
+  } | null>;
 }
 
 const sessionKey = (tenantId: string, branchId: string) => `${tenantId}:${branchId}`;
@@ -637,6 +650,20 @@ export class WhatsAppSessionManager
         body: typeof message.body === 'string' ? message.body : '',
         fromMe: !!message.fromMe,
         type: message.type ?? 'chat',
+        messageId: message.id?._serialized,
+        hasMedia: !!message.hasMedia,
+        downloadMedia: message.hasMedia
+          ? async () => {
+              const media = await message.downloadMedia();
+              return media
+                ? {
+                    mimetype: media.mimetype,
+                    data: media.data,
+                    filename: media.filename ?? null,
+                  }
+                : null;
+            }
+          : undefined,
       } satisfies WhatsAppMessageEvent);
     } catch (err) {
       // Un mensaje mal formado no puede tumbar la sesión.

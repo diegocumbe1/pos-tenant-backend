@@ -16,6 +16,12 @@ export const ACTIVATION_REQUEST_ALERT = 'activation.requested';
  */
 export const VERTICAL_ADDED_ALERT = 'vertical.added';
 
+/**
+ * Llegó un posible comprobante de pago al WhatsApp de Lynko
+ * (PaymentProofsService). Sigue abierta mientras haya comprobantes sin resolver.
+ */
+export const PAYMENT_PROOF_ALERT = 'payment.proof';
+
 export interface PushResult {
   sent: number;
   failed: number;

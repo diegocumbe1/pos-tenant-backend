@@ -394,6 +394,23 @@ export class SupabaseService {
     };
   }
 
+  /** Enlace temporal a un archivo privado (para mostrarlo en la consola). */
+  async createPrivateSignedUrl(path: string, expiresInSeconds = 600) {
+    await this.ensurePrivateBucket();
+
+    const { data, error } = await this.admin.storage
+      .from(this.privateBucket)
+      .createSignedUrl(path, expiresInSeconds);
+
+    if (error || !data) {
+      this.logger.warn(
+        `Signed URL failed for ${path}: ${error?.message ?? 'no data'}`,
+      );
+      return null;
+    }
+    return data.signedUrl;
+  }
+
   async deletePrivateFile(path: string) {
     await this.ensurePrivateBucket();
 

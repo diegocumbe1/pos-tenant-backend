@@ -1,6 +1,7 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -16,6 +17,13 @@ import {
   toAuthenticatedUser,
 } from '../helpers/tenant-access';
 import { AuthenticatedUser } from '../types/tenant-context.interface';
+import {
+  assertDemoTenantAlive,
+  isDeniedForDemo,
+  isDemoSandboxEnabled,
+  isDemoToken,
+  verifyDemoToken,
+} from '../../demo/demo-auth';
 
 type TimedRequest = Request & {
   requestTimings?: Record<string, number>;
@@ -58,6 +66,23 @@ export class JwtAuthGuard implements CanActivate {
     try {
       const token = this.extractBearerToken(authHeader);
 
+      // Demo de la landing: token propio de Lynko, solo para un negocio demo vivo.
+      if (isDemoToken(token)) {
+        if (!isDemoSandboxEnabled()) throw new UnauthorizedException('Demo no disponible');
+        const demo = await verifyDemoToken(token);
+        await assertDemoTenantAlive(this.prisma, demo.tenantId);
+        if (isDeniedForDemo(req.method, req.originalUrl)) {
+          throw new ForbiddenException('Esto no está disponible en la demo.');
+        }
+        const demoPayload = { sub: demo.sub, aud: this.audience } as unknown as SupabaseJwtPayload;
+        req.authPayload = demoPayload;
+        const demoUser = await this.loadUserCached(demoPayload);
+        if (demoUser.tenantId !== demo.tenantId) throw new UnauthorizedException('Token de demo inválido');
+        req.user = demoUser;
+        req.requestTimings.jwtGuard = this.elapsed(guardStart);
+        return true;
+      }
+
       const jwtStart = performance.now();
       const { payload } = await jwtVerify(token, this.jwks, {
         issuer: this.issuer,
@@ -93,6 +118,7 @@ export class JwtAuthGuard implements CanActivate {
       req.requestTimings.jwtGuard = this.elapsed(guardStart);
       return true;
     } catch (error) {
+      if (error instanceof ForbiddenException) throw error;
       const reason = this.describe(error, authHeader);
       this.logger.warn(`401 on ${route} — ${reason}`);
       throw new UnauthorizedException(reason);
