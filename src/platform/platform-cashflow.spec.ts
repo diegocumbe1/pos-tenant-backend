@@ -302,6 +302,18 @@ describe('en camino al banco (datáfono)', () => {
     expect(m.income.clients[0].settlement?.settledAt).toBeNull();
   });
 
+  it('la retefuente baja el neto pero no se suma a las comisiones (no es gasto)', () => {
+    const input = base();
+    input.payments[0].withholdingCOP = 5445;
+    input.payments[0].netCOP = 349002;
+    const m = summarizeMonth(input, '2026-11');
+    expect(m.bank.fees).toBe(8553);
+    expect(m.bank.withheld).toBe(5445);
+    expect(m.income.received).toBe(363000);
+    expect(m.income.clients[0].settlement?.netCOP).toBe(349002);
+    expect(m.income.clients[0].settlement?.withholdingCOP).toBe(5445);
+  });
+
   it('al llegar deja de estar en camino', () => {
     const input = base();
     input.payments[0].settledAt = d('2026-11-23');

@@ -356,6 +356,15 @@ export class UpdatePaymentTraceDto {
   @Min(0)
   feeCOP?: number;
 
+  @ApiPropertyOptional({
+    description:
+      'Retenciones descontadas por el adquirente (retefuente, ICA, IVA). No es gasto: anticipo de impuestos (COP)',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  withholdingCOP?: number;
+
   @ApiPropertyOptional({ description: 'Lo que llegó neto a la cuenta (COP)' })
   @IsOptional()
   @IsInt()

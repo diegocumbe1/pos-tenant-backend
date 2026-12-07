@@ -2690,11 +2690,14 @@ model SubscriptionPayment {
   //   expectedSettlementAt → día hábil en que se espera el abono
   //   settledAt            → cuándo llegó de verdad (NULL = en camino)
   //   feeCOP / netCOP      → comisión + IVA descontados / lo que llegó neto
+  //   withholdingCOP       → retenciones descontadas (retefuente, ICA, IVA): NO es
+  //                          gasto, es anticipo de impuestos. neto = pago − fee − esto
   channel              String?
   settlementAccount    String?
   expectedSettlementAt DateTime?
   settledAt            DateTime?
   feeCOP               Int?
+  withholdingCOP       Int?
   netCOP               Int?
   internalNote         String?
 

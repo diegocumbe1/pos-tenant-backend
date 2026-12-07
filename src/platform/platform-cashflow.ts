@@ -29,6 +29,7 @@ export type CashflowPayment = {
   expectedSettlementAt?: Date | null;
   settledAt?: Date | null;
   feeCOP?: number | null;
+  withholdingCOP?: number | null;
   netCOP?: number | null;
 };
 
@@ -133,6 +134,7 @@ export type ClientLine = {
     expectedAt: string;
     settledAt: string | null;
     feeCOP: number | null;
+    withholdingCOP: number | null;
     netCOP: number | null;
   };
 };
@@ -217,6 +219,7 @@ export function summarizeMonth(input: CashflowInput, month: string) {
               expectedAt: p.expectedSettlementAt.toISOString(),
               settledAt: p.settledAt ? p.settledAt.toISOString() : null,
               feeCOP: p.feeCOP ?? null,
+              withholdingCOP: p.withholdingCOP ?? null,
               netCOP: p.netCOP ?? null,
             },
           }
@@ -377,8 +380,13 @@ export function summarizeMonth(input: CashflowInput, month: string) {
     }
   }
   let monthFees = 0;
+  // Retenciones del mes: bajan lo que llega al banco pero NO son gasto (se
+  // cruzan en la declaración). Van aparte para no inflar el costo de cobrar.
+  let monthWithheld = 0;
   for (const p of input.payments) {
-    if (p.feeCOP && inMonth(p.paidAt)) monthFees += p.feeCOP;
+    if (!inMonth(p.paidAt)) continue;
+    if (p.feeCOP) monthFees += p.feeCOP;
+    if (p.withholdingCOP) monthWithheld += p.withholdingCOP;
   }
 
   const expected = received + pending;
@@ -411,6 +419,7 @@ export function summarizeMonth(input: CashflowInput, month: string) {
         a.expectedAt.localeCompare(b.expectedAt),
       ),
       fees: round2(monthFees),
+      withheld: round2(monthWithheld),
     },
     /** Caja real: solo plata que ya entró menos plata que ya salió. */
     cashBalance: round2(received - paidExp),

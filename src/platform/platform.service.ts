@@ -112,6 +112,7 @@ interface TraceData {
   settlementAccount?: string | null;
   internalNote?: string | null;
   feeCOP?: number;
+  withholdingCOP?: number;
   netCOP?: number;
   settledAt?: Date | null;
   expectedSettlementAt?: Date;
@@ -1761,6 +1762,7 @@ export class PlatformService {
             expectedSettlementAt: true,
             settledAt: true,
             feeCOP: true,
+            withholdingCOP: true,
             netCOP: true,
           },
         }),
@@ -3082,6 +3084,7 @@ export class PlatformService {
       expectedSettlementAt: p.expectedSettlementAt?.toISOString(),
       settledAt: p.settledAt?.toISOString(),
       feeCOP: p.feeCOP ?? undefined,
+      withholdingCOP: p.withholdingCOP ?? undefined,
       netCOP: p.netCOP ?? undefined,
       internalNote: p.internalNote ?? undefined,
       installment:
@@ -3110,7 +3113,12 @@ export class PlatformService {
     t: UpdatePaymentTraceDto,
     paidAt: Date,
     amount: number,
-    current?: { channel: string | null; expectedSettlementAt: Date | null },
+    current?: {
+      channel: string | null;
+      expectedSettlementAt: Date | null;
+      feeCOP?: number | null;
+      withholdingCOP?: number | null;
+    },
   ) {
     const channel = t.channel ?? current?.channel ?? null;
     const data: TraceData = {};
@@ -3119,13 +3127,20 @@ export class PlatformService {
       data.settlementAccount = t.settlementAccount.trim() || null;
     if (t.internalNote !== undefined)
       data.internalNote = t.internalNote.trim() || null;
+    // Retenciones: bajan lo que llega al banco pero NO son gasto (anticipo de
+    // impuestos). La comisión sí es gasto. neto = pago − comisión − retenciones.
+    if (t.withholdingCOP !== undefined) data.withholdingCOP = t.withholdingCOP;
+    const withholding = t.withholdingCOP ?? current?.withholdingCOP ?? 0;
     if (t.feeCOP !== undefined) {
       data.feeCOP = t.feeCOP;
-      // Sin neto escrito, el neto es lo pagado menos la comisión.
-      data.netCOP = t.netCOP ?? Math.max(0, amount - t.feeCOP);
+      // Sin neto escrito, el neto es lo pagado menos comisión y retenciones.
+      data.netCOP = t.netCOP ?? Math.max(0, amount - t.feeCOP - withholding);
     } else if (t.netCOP !== undefined) {
       data.netCOP = t.netCOP;
-      data.feeCOP = Math.max(0, amount - t.netCOP);
+      data.feeCOP = Math.max(0, amount - t.netCOP - withholding);
+    } else if (t.withholdingCOP !== undefined && current?.feeCOP != null) {
+      // Solo cambió la retención: el neto se recalcula con la comisión guardada.
+      data.netCOP = Math.max(0, amount - current.feeCOP - withholding);
     }
     if (t.settledAt !== undefined) {
       data.settledAt = t.settledAt ? settlementDay(t.settledAt) : null;
