@@ -41,6 +41,17 @@ import {
   weekStartDayCO,
 } from '../common/date.util';
 
+/**
+ * El restaurante guarda el medio en minúscula ('cash' | 'card' | 'transfer' |
+ * 'qr'); Flujo de caja y las cuentas de cierre hablan en los medios de Finanzas.
+ * El QR es una transferencia: entra a una cuenta, nunca al cajón.
+ */
+function restaurantCashMethod(method: string): string {
+  const m = method.toUpperCase();
+  if (m === 'CASH' || m === 'CARD') return m;
+  return 'TRANSFER';
+}
+
 interface Range {
   from: Date;
   to: Date;
@@ -1246,7 +1257,11 @@ export class FinanceService {
                 order: { branchId: ctx.branchId },
                 paidAt: window,
               },
-              select: { paidAt: true, totalCOP: true },
+              select: {
+                paidAt: true,
+                totalCOP: true,
+                contributions: { select: { method: true, amount: true } },
+              },
             })
           : Promise.resolve([]),
         // Las citas cobradas entran por sus pagos, no aquí.
@@ -1334,13 +1349,39 @@ export class FinanceService {
 
     const rows: CashMovement[] = [];
     for (const split of splits) {
-      rows.push({
-        at: split.paidAt,
-        direction: 'IN',
-        category: 'SALES',
-        origin: 'SALES',
-        amountCOP: split.totalCOP,
-      });
+      // Un cobro por cada medio con que se pagó, para que Flujo de caja diga
+      // cuánto entró en efectivo y cuánto por transferencia, y cada cierre de
+      // caja lo cuente en su cuenta. Si los aportes no suman lo cobrado (datos
+      // viejos), queda una sola fila: el total manda sobre el desglose.
+      const parts = split.contributions.filter((c) => c.amount > 0);
+      const sum = parts.reduce((s, c) => s + c.amount, 0);
+      const byMethod =
+        parts.length > 0 && sum === split.totalCOP
+          ? parts.map((c) => ({
+              amountCOP: c.amount,
+              method: restaurantCashMethod(c.method),
+            }))
+          : [
+              {
+                amountCOP: split.totalCOP,
+                method:
+                  parts.length === 1
+                    ? restaurantCashMethod(parts[0].method)
+                    : parts.length > 1
+                      ? 'MIXED'
+                      : undefined,
+              },
+            ];
+      for (const part of byMethod) {
+        rows.push({
+          at: split.paidAt,
+          direction: 'IN',
+          category: 'SALES',
+          origin: 'SALES',
+          amountCOP: part.amountCOP,
+          method: part.method,
+        });
+      }
     }
     for (const appt of appointments) {
       rows.push({
@@ -2240,6 +2281,64 @@ export class FinanceService {
     }
 
     return { from: dayStartCO(fromDay), to: dayEndCO(toDay), label: period };
+  }
+
+  /**
+   * El dashboard con la venta del período anterior, para el "% vs período
+   * anterior". Se compara el MISMO TRAMO transcurrido: el 1–8 de diciembre a
+   * las 9 a. m. contra el 1–8 de noviembre a la misma hora, no contra el mes
+   * completo (eso haría ver toda mitad de mes como una caída). Sale de la misma
+   * función `dashboard`, así que "ventas" significa lo mismo en las dos cifras.
+   * Solo la usa el endpoint: los cálculos internos no pagan la segunda consulta.
+   */
+  async dashboardWithComparison(ctx: TenantContext, query: PeriodQueryDto) {
+    const previous = this.previousRange(query);
+    const [current, before] = await Promise.all([
+      this.dashboard(ctx, query),
+      previous
+        ? this.dashboard(ctx, {
+            period: 'custom',
+            dateFrom: previous.from.getTime(),
+            dateTo: previous.to.getTime(),
+            topProducts: 1,
+          } as PeriodQueryDto)
+        : null,
+    ]);
+    return {
+      ...current,
+      /** null = no hay período anterior comparable (el tramo aún no empieza). */
+      previousRevenue: before ? before.revenue : null,
+      previousDateFrom: previous?.from.toISOString() ?? null,
+      previousDateTo: previous?.to.toISOString() ?? null,
+    };
+  }
+
+  private previousRange(
+    query: PeriodQueryDto,
+  ): { from: Date; to: Date } | null {
+    const range = this.resolveRange(query);
+    const end = Math.min(range.to.getTime(), Date.now());
+    const elapsed = end - range.from.getTime();
+    if (elapsed <= 0) return null;
+
+    let from: Date;
+    if (range.label === 'month') {
+      // Inicio del mes anterior en Colombia (el mes anterior puede ser más corto).
+      from = dayStartCO(monthStartDayCO(new Date(range.from.getTime() - 1)));
+    } else if (range.label === 'week') {
+      from = new Date(range.from.getTime() - 7 * 86_400_000);
+    } else if (range.label === 'today') {
+      from = new Date(range.from.getTime() - 86_400_000);
+    } else {
+      from = new Date(
+        range.from.getTime() - (range.to.getTime() - range.from.getTime() + 1),
+      );
+    }
+    // Nunca se monta sobre el período actual.
+    const to = new Date(
+      Math.min(from.getTime() + elapsed, range.from.getTime() - 1),
+    );
+    return { from, to };
   }
 
   private resolvePayrollMonth(query: PeriodQueryDto) {

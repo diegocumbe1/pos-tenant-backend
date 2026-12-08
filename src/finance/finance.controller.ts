@@ -206,7 +206,7 @@ export class FinanceController {
     @CurrentTenant() ctx: TenantContext,
     @Query() query: PeriodQueryDto,
   ) {
-    return this.financeService.dashboard(ctx, query);
+    return this.financeService.dashboardWithComparison(ctx, query);
   }
 
   @Get('cash-balance')
