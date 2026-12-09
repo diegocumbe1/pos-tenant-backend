@@ -305,7 +305,14 @@ export class InventoryService {
       orderBy: { name: 'asc' },
     });
 
-    return { alerts: ingredients.map((item) => this.toIngredientDto(item)) };
+    // El stock y el mínimo están en la unidad de COMPRA (es en la que se
+    // descuenta): la alerta lleva esa unidad, no la de receta.
+    return {
+      alerts: ingredients.map((item) => ({
+        ...this.toIngredientDto(item),
+        unit: item.purchaseUnit,
+      })),
+    };
   }
 
   async getRecipe(ctx: TenantContext, productId: string) {
