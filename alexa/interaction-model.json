@@ -505,6 +505,30 @@
             "cuánto cuesta el {producto}",
             "busca {producto}"
           ]
+        },
+        {
+          "name": "ask_lynko",
+          "slots": [
+            {
+              "name": "pregunta",
+              "type": "AMAZON.SearchQuery"
+            }
+          ],
+          "samples": [
+            "pregunta {pregunta}",
+            "tengo una pregunta {pregunta}",
+            "una pregunta {pregunta}",
+            "quiero saber {pregunta}",
+            "quisiera saber {pregunta}",
+            "necesito saber {pregunta}",
+            "pregúntale a linko {pregunta}",
+            "pregúntale a lynko {pregunta}",
+            "consulta {pregunta}",
+            "explícame {pregunta}",
+            "ayúdame con {pregunta}",
+            "cuéntame {pregunta}",
+            "averigua {pregunta}"
+          ]
         }
       ],
       "types": [

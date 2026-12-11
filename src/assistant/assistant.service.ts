@@ -95,12 +95,28 @@ export class AssistantService {
     for (const code of permissions) this.scope.assertPermission(ctx, code);
     // Plan y cupo del mes. El super-admin consultando la cartera no gasta el
     // cupo del negocio: no es el negocio el que pregunta.
-    if (!actor.isPlatformAdmin) await this.quota.assertAvailable(business.id, business.name);
+    if (!actor.isPlatformAdmin)
+      await this.quota.assertAvailable(business.id, business.name);
     return {
       ctx,
       branchIds: await this.scope.branchesOf(business.id),
       seesCosts: this.scope.canSeeInternalCosts(actor),
     };
+  }
+
+  /**
+   * Plan y cupo, sin consultar nada.
+   *
+   * Para los canales que gastan ANTES de pedir datos —el comodín con Claude
+   * responde preguntas generales sin tocar una herramienta— y por eso no
+   * pasarían por `open()`. Básico no tiene asistente: tampoco por esta vía.
+   */
+  async assertAssistantAvailable(
+    actor: AuthenticatedUser,
+    business: BusinessRef,
+  ): Promise<void> {
+    if (!actor.isPlatformAdmin)
+      await this.quota.assertAvailable(business.id, business.name);
   }
 
   /**

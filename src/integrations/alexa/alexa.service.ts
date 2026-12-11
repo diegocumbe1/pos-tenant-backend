@@ -56,6 +56,12 @@ import {
 import { AlexaSkillRepository } from './alexa-skill.repository';
 import { overviewSpeech } from './platform-speech';
 import { debtDocument, reportDocument, salesDocument } from './apl/report.apl';
+import { ClaudeAskService } from '../../assistant/llm/claude-ask.service';
+import {
+  runAssistantTool,
+  ToolInputError,
+} from '../../assistant/tools/assistant-tools';
+import { sendProgressiveResponse } from './progressive-response';
 /**
  * Plata dicha en voz alta.
  *
@@ -80,6 +86,12 @@ const BUSINESS_SLOT = 'negocio';
 const PERIOD_SLOT = 'periodo';
 const CATEGORY_SLOT = 'categoria';
 const PRODUCT_SLOT = 'producto';
+const QUESTION_SLOT = 'pregunta';
+/**
+ * Lo que le queda a Claude para contestar. Amazon corta a los ~8 s; el resto
+ * se va en verificar la firma, resolver el actor y viajar.
+ */
+const ASK_BUDGET_MS = 6000;
 /** Por voz no se retienen más de tres nombres seguidos. */
 const MAX_NAMES = 3;
 const askForCode = (skill: AlexaSkill): string =>
@@ -117,6 +129,7 @@ export class AlexaService {
     private readonly assistant: AssistantService,
     private readonly scope: AssistantScopeService,
     @Optional() private readonly telemetry?: AssistantTelemetryService,
+    @Optional() private readonly claude?: ClaudeAskService,
   ) {}
 
   async handleRequest(
@@ -452,6 +465,12 @@ export class AlexaService {
               await this.assistant.inventoryStatus(actor, business),
             ),
         );
+      case 'ask_lynko':
+        // El texto de la pregunta nunca se registra: solo el nombre del intent.
+        this.logger.log('IntentRequest: ask_lynko');
+        return this.guarded(envelope, skill, (actor) =>
+          this.askLynko(envelope, skill, request, actor),
+        );
       case 'AMAZON.HelpIntent':
         this.logger.log('IntentRequest: AMAZON.HelpIntent');
         return this.speak(
@@ -496,6 +515,141 @@ export class AlexaService {
         this.logger.log(`Unhandled intent: ${name}`);
         return this.fallback(envelope);
     }
+  }
+
+  /**
+   * Pregunta libre: Claude elige la consulta y arma la frase.
+   *
+   * El negocio se resuelve aquí, por cada herramienta, con las mismas reglas
+   * que los intents fijos: el de la skill si es de un negocio, si no el
+   * nombrado o el de la conversación. Claude nunca decide a qué datos entra.
+   */
+  private async askLynko(
+    envelope: RequestEnvelope,
+    skill: AlexaSkill,
+    request: IntentRequest,
+    actor: AuthenticatedUser,
+  ): Promise<ResponseEnvelope> {
+    const remembered = this.rememberedBusinessId(envelope);
+    const keep = remembered ? { businessId: remembered } : undefined;
+    const question = this.slotValue(request, QUESTION_SLOT);
+    if (!question) {
+      this.outcome('CLARIFIED');
+      return this.speak(
+        '¿Qué quieres saber?',
+        false,
+        '¿Qué quieres saber?',
+        undefined,
+        keep,
+      );
+    }
+    if (!this.claude?.enabled) {
+      this.outcome('FALLBACK');
+      return this.speak(
+        'Las preguntas libres todavía no están activadas. Puedes decir: cuánto vendí hoy, quién me debe, o qué se está acabando.',
+        false,
+        undefined,
+        undefined,
+        keep,
+      );
+    }
+
+    // El plan se valida ANTES de Claude: una pregunta general no toca ninguna
+    // herramienta, así que `AssistantService.open()` nunca la cortaría. Sin
+    // esto, un negocio en Básico tendría Claude gratis por voz.
+    if (!actor.isPlatformAdmin) {
+      const resolution = await this.scope.resolveBusiness(
+        actor,
+        undefined,
+        remembered,
+        skill.tenantId ?? undefined,
+      );
+      if (resolution.status !== 'resolved') {
+        this.outcome('CLARIFIED');
+        return this.speak(this.businessPrompt(resolution), false);
+      }
+      await this.assistant.assertAssistantAvailable(actor, resolution.business);
+    }
+
+    const started = Date.now();
+    // Sin await: llenar el silencio no debe restarle tiempo a la respuesta.
+    void sendProgressiveResponse(envelope, 'Dame un segundo, lo reviso.');
+
+    let businessId = remembered;
+    const result = await this.claude.ask({
+      question,
+      now: new Intl.DateTimeFormat('es-CO', {
+        timeZone: 'America/Bogota',
+        dateStyle: 'full',
+        timeStyle: 'short',
+      }).format(new Date()),
+      budgetMs: ASK_BUDGET_MS - (Date.now() - started),
+      runTool: async (name, input) => {
+        const spoken =
+          typeof input['negocio'] === 'string' && input['negocio'].trim()
+            ? input['negocio'].trim()
+            : undefined;
+        const resolution = await this.scope.resolveBusiness(
+          actor,
+          spoken,
+          businessId,
+          skill.tenantId ?? undefined,
+        );
+        if (resolution.status !== 'resolved')
+          throw new ToolInputError(
+            `No sé de cuál negocio. Pregúntale al usuario: ${this.businessPrompt(resolution)}`,
+          );
+        businessId = resolution.business.id;
+        const state = this.observation.getStore();
+        if (state) {
+          state.tenantId = resolution.business.id;
+          state.vertical = resolution.business.vertical?.code ?? state.vertical;
+        }
+        return runAssistantTool(
+          this.assistant,
+          actor,
+          resolution.business,
+          name,
+          input,
+        );
+      },
+    });
+
+    const attributes = businessId ? { businessId } : undefined;
+    // `if` y no `switch`: los `case` de este tramo los lee la prueba del modelo
+    // de interacción como si fueran intents.
+    if (result.status === 'answered')
+      return this.speak(
+        result.text,
+        false,
+        '¿Quieres preguntar algo más?',
+        {
+          type: 'Simple',
+          title: 'Lynko',
+          content: `${question}\n\n${result.text}`,
+        },
+        attributes,
+      );
+    if (result.status === 'refused') {
+      this.outcome('FALLBACK');
+      return this.speak(
+        'Esa pregunta no la puedo responder.',
+        false,
+        undefined,
+        undefined,
+        attributes,
+      );
+    }
+    this.outcome('ERROR');
+    return this.speak(
+      result.status === 'timeout'
+        ? 'Esa me está tomando demasiado. Prueba con algo más concreto, como cuánto vendí hoy.'
+        : 'No pude responder eso ahora. Intenta de nuevo en un momento.',
+      false,
+      undefined,
+      undefined,
+      attributes,
+    );
   }
 
   /** Never logs or echoes the spoken phrase. */

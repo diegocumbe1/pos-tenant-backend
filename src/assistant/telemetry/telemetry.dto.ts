@@ -29,6 +29,8 @@ export const INTENTS = new Set([
   'catalog_category',
   'product_lookup',
   'list_businesses',
+  // Pregunta libre respondida con LLM (Alexa). Ver ClaudeAskService.
+  'ask_lynko',
   // Conversación: no son consultas de datos, pero saber cuántos mensajes se
   // van en saludos y menús es lo que dice si el agente está ayudando o
   // entreteniendo.

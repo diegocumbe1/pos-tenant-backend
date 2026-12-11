@@ -20,6 +20,7 @@ import { ConversationService } from './conversation/conversation.service';
 import { IdentityResolverService } from './identity/identity-resolver.service';
 import { IntentResolverService } from './intents/intent-resolver.service';
 import { AgentProposalsService } from './proposals/agent-proposals.service';
+import { ClaudeAskService } from './llm/claude-ask.service';
 import { ExpenseFlow } from './proposals/expense.flow';
 import { RetailSaleFlow } from './proposals/retail-sale.flow';
 
@@ -59,11 +60,14 @@ import { RetailSaleFlow } from './proposals/retail-sale.flow';
     AgentProposalsService,
     LynkoAgentService,
     WhatsAppInboundService,
+    // Comodín con LLM. Apagado salvo ASSISTANT_LLM_ENABLED=true.
+    ClaudeAskService,
   ],
   exports: [
     AssistantService,
     AssistantScopeService,
     LynkoAgentService,
+    ClaudeAskService,
     AssistantTelemetryModule,
   ],
 })
