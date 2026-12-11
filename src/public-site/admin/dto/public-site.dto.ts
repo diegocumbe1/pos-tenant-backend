@@ -142,7 +142,7 @@ export class UpdatePublicSiteThemeDto {
   backgroundType?: string;
 
   @IsOptional()
-  @IsIn(['modern', 'editorial', 'classic', 'rounded'])
+  @IsIn(['modern', 'editorial', 'classic', 'rounded', 'sport'])
   fontStyle?: string;
 
   // Acepta URL absoluta, ruta relativa (/favicon.png) o data URI.
