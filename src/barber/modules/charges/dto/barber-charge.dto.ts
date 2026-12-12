@@ -129,6 +129,19 @@ export class CreateBarberChargeDto {
 }
 
 export class UpdateBarberChargeDto {
+  // Pasar el cobro a otro plan (o al mismo, ya editado): cambia a qué plan
+  // apunta. El nombre, valor y sesiones los manda el cliente explícitos.
+  @IsOptional()
+  @IsString()
+  serviceId?: string;
+
+  // Qué se cobró. Se reescribe solo cuando se pide (p. ej. al pasarlo al plan
+  // renombrado "Personalizado x 3"); renombrar el plan no lo cambia solo.
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  concept?: string;
+
   @IsOptional()
   @IsInt()
   @Min(0)

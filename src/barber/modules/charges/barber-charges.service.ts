@@ -515,12 +515,22 @@ export class BarberChargesService {
     const endsOn =
       dto.endsOn === undefined ? dayOf(current.endsOn) : dto.endsOn;
     this.assertDayOrder(startsOn ?? undefined, endsOn ?? undefined);
+    if (dto.serviceId) {
+      await this.tenantHelper.assertScopedRecord(
+        'barberService',
+        ctx,
+        dto.serviceId,
+        'Service',
+      );
+    }
 
     await this.prisma.barberCharge.update({
       where: { id },
       data: {
         totalCOP: dto.totalCOP,
         note: dto.note,
+        ...(dto.serviceId ? { serviceId: dto.serviceId } : {}),
+        ...(dto.concept !== undefined ? { concept: dto.concept.trim() } : {}),
         ...(dto.startsOn !== undefined
           ? { startsOn: dto.startsOn ? dateOf(dto.startsOn) : null }
           : {}),
