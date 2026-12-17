@@ -32,6 +32,7 @@ import {
   FreezeBarberChargeDto,
   ListBarberChargesQueryDto,
   ListBarberMembershipsQueryDto,
+  RegisterPlanSessionsDto,
   RenewBarberChargeDto,
   SettleBarberSessionsDto,
   UpdateBarberChargeDto,
@@ -822,6 +823,94 @@ export class BarberChargesService {
     return this.findOne(ctx, id);
   }
 
+  /**
+   * Registra de una vez sesiones que ya hizo y no se anotaron (se organiza la
+   * cuenta después: "lleva 4 de 8"). Cada una es una asistencia cumplida en su
+   * día, cubierta por este plan; se valida una por una contra la vigencia y el
+   * cupo, igual que si se hubiera marcado ese día. Si una no cabe, no se
+   * registra ninguna.
+   */
+  async registerSessions(
+    ctx: TenantContext,
+    id: string,
+    dto: RegisterPlanSessionsDto,
+  ) {
+    const charge = await this.findScoped(ctx, id);
+    if (!charge.customerId) {
+      throw new BadRequestException('Este cobro no tiene cliente');
+    }
+    const customerId = charge.customerId;
+    const serviceId = dto.serviceId ?? charge.serviceId;
+    if (!serviceId) {
+      throw new BadRequestException('Escoge a qué clase corresponden');
+    }
+    await this.tenantHelper.assertScopedRecord(
+      'barberService',
+      ctx,
+      serviceId,
+      'Service',
+    );
+    const today = calendarDayCO(new Date());
+    const sessions = [...dto.sessions].sort((a, b) =>
+      a.day.localeCompare(b.day),
+    );
+    if (sessions.some((x) => x.day > today)) {
+      throw new BadRequestException(
+        'Solo se registran sesiones de hoy o de antes',
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      for (const session of sessions) {
+        // Se relee el plan en cada una: la anterior ya gastó cupo.
+        const current = await tx.barberCharge.findUniqueOrThrow({
+          where: { id },
+          include: CHARGE_INCLUDE,
+        });
+        const problem = this.coverageProblem(current, customerId, session.day);
+        if (problem) {
+          throw new BadRequestException(
+            `${formatDateCO(`${session.day}T12:00:00${CO_UTC_OFFSET}`)}: ${problem}`,
+          );
+        }
+        const at = new Date(
+          `${session.day}T${session.time ?? '12:00'}:00${CO_UTC_OFFSET}`,
+        );
+        await tx.barberAppointment.create({
+          data: {
+            tenantId: ctx.tenantId,
+            branchId: ctx.branchId,
+            customerId,
+            serviceId,
+            scheduledAt: at,
+            scheduledEnd: new Date(at.getTime() + 60 * 60_000),
+            servedAt: at,
+            status: 'COMPLETED',
+            source: 'backfill',
+            notes: 'Sesión registrada después',
+            coveredByChargeId: id,
+            priceCOP: 0,
+            costCOP: 0,
+          },
+        });
+      }
+      // Visitas y última visita del cliente, recalculadas.
+      const agg = await tx.barberAppointment.aggregate({
+        where: { customerId, status: { in: COMPLETED_STATUS_VARIANTS } },
+        _count: { _all: true },
+        _max: { servedAt: true },
+      });
+      await tx.barberCustomer.update({
+        where: { id: customerId },
+        data: {
+          totalVisits: agg._count._all,
+          lastVisitAt: agg._max.servedAt ?? null,
+        },
+      });
+    });
+    return this.findOne(ctx, id);
+  }
+
   async uncover(ctx: TenantContext, appointmentId: string) {
     await this.tenantHelper.assertScopedRecord(
       'barberAppointment',
@@ -960,9 +1049,16 @@ export class BarberChargesService {
           message: `Su plan está congelado hasta el ${formatDateCO(`${frozen.end}T12:00:00${CO_UTC_OFFSET}`)}`,
         });
       } else if (endsOn && onDay > endsOn) {
+        // Antes de darlo por vencido: ¿le quedaron sesiones? Casi siempre es
+        // que vino y no se registró; se anotan con "Registrar sesiones".
+        const unused = this.unusedAtEnd(plan);
         reasons.push({
           code: 'PLAN_EXPIRED',
-          message: `Su plan venció el ${formatDateCO(`${endsOn}T12:00:00${CO_UTC_OFFSET}`)}`,
+          message:
+            `Su plan venció el ${formatDateCO(`${endsOn}T12:00:00${CO_UTC_OFFSET}`)}` +
+            (unused && unused.left > 0
+              ? ` y le quedaron ${unused.left} de ${unused.total} sesiones sin registrar`
+              : ''),
         });
       } else if (startsOn && onDay < startsOn) {
         reasons.push({
@@ -1090,7 +1186,7 @@ export class BarberChargesService {
                   start: cycle.start,
                   end: cycle.end,
                   used: cycle.used,
-                  left: Math.max(0, plan!.sessionsPerMonth! - cycle.used),
+                  left: Math.max(0, plan.sessionsPerMonth! - cycle.used),
                 }
               : null,
             perSessionCOP: planDto.perSessionCOP,
@@ -1981,6 +2077,36 @@ export class BarberChargesService {
         voidedReason: p.voidedReason,
       })),
     };
+  }
+
+  /**
+   * Sesiones que le quedaron sin usar al terminar el plan: del paquete, de la
+   * bolsa acumulada o del último mes de plan. null si el plan no cuenta sesiones.
+   */
+  private unusedAtEnd(
+    charge: ChargeRow,
+  ): { left: number; total: number } | null {
+    if (charge.sessionsTotal !== null) {
+      return {
+        total: charge.sessionsTotal,
+        left: Math.max(
+          0,
+          charge.sessionsTotal - charge._count.coveredAppointments,
+        ),
+      };
+    }
+    const pool = charge.sessionsAccumulate ? this.planPool(charge) : null;
+    if (pool)
+      return { total: pool.total, left: Math.max(0, pool.total - pool.used) };
+    const endsOn = dayOf(charge.endsOn);
+    if (charge.sessionsPerMonth !== null && endsOn) {
+      const used = this.cycleUsage(charge, endsOn).used;
+      return {
+        total: charge.sessionsPerMonth,
+        left: Math.max(0, charge.sessionsPerMonth - used),
+      };
+    }
+    return null;
   }
 
   /** Por qué este cobro NO cubre esa cita, o null si la cubre. */

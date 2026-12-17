@@ -369,6 +369,34 @@ export class SettleBarberSessionsDto {
   payments?: BarberPaymentInputDto[];
 }
 
+/**
+ * Sesiones que ya hizo y no se registraron a tiempo (se organiza después):
+ * cada una queda como asistencia cumplida en su día, cubierta por el plan.
+ */
+export class BackfillSessionDto {
+  @Matches(DAY_RE)
+  day!: string;
+
+  // 'HH:mm' de la clase. Sin dato = 12:00.
+  @IsOptional()
+  @Matches(/^\d{2}:\d{2}$/)
+  time?: string;
+}
+
+export class RegisterPlanSessionsDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(62)
+  @ValidateNested({ each: true })
+  @Type(() => BackfillSessionDto)
+  sessions!: BackfillSessionDto[];
+
+  // La clase a la que va (Entrenamiento). Sin dato = el servicio del plan.
+  @IsOptional()
+  @IsString()
+  serviceId?: string;
+}
+
 export class CoverOverQuotaDto {
   @IsString()
   appointmentId!: string;

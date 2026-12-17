@@ -24,6 +24,7 @@ import {
   BarberPaymentInputDto,
   CoverAppointmentDto,
   CoverOverQuotaDto,
+  RegisterPlanSessionsDto,
   CreateBarberChargeDto,
   CreateBarberGroupChargeDto,
   CustomerPaymentDto,
@@ -250,6 +251,17 @@ export class BarberChargesController {
     @Body() dto: CoverAppointmentDto,
   ) {
     return this.chargesService.cover(ctx, id, dto.appointmentId);
+  }
+
+  // Sesiones que ya hizo y se registran después: quedan cubiertas por el plan.
+  @Post(':id/register-sessions')
+  @RequirePermissions('barber:appointments:write')
+  registerSessions(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: RegisterPlanSessionsDto,
+  ) {
+    return this.chargesService.registerSessions(ctx, id, dto);
   }
 
   // Sesión pasada del cupo mensual: la cubre el plan contando en el mes
