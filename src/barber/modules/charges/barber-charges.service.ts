@@ -361,6 +361,7 @@ export class BarberChargesService {
     let endsOn = dto.endsOn ?? null;
     let sessionsTotal = dto.sessionsTotal ?? null;
     let sessionsPerMonth = dto.sessionsPerMonth ?? null;
+    let sessionsAccumulate = dto.sessionsAccumulate ?? false;
 
     if (dto.appointmentId) {
       await this.tenantHelper.assertScopedRecord(
@@ -404,6 +405,7 @@ export class BarberChargesService {
           validityDays: true,
           sessionsIncluded: true,
           sessionsPerMonth: true,
+          sessionsAccumulate: true,
         },
       });
       concept = concept || service.name;
@@ -422,6 +424,9 @@ export class BarberChargesService {
       }
       if (dto.sessionsPerMonth === undefined) {
         sessionsPerMonth = service.sessionsPerMonth;
+      }
+      if (dto.sessionsAccumulate === undefined) {
+        sessionsAccumulate = service.sessionsAccumulate;
       }
     }
     if (customerId) {
@@ -483,6 +488,7 @@ export class BarberChargesService {
           dueOn: dto.dueOn ? dateOf(dto.dueOn) : null,
           sessionsTotal,
           sessionsPerMonth,
+          sessionsAccumulate,
           note: dto.note ?? null,
           userId: ctx.userId,
           userName: ctx.name,
@@ -546,6 +552,9 @@ export class BarberChargesService {
         ...(dto.sessionsPerMonth !== undefined
           ? { sessionsPerMonth: dto.sessionsPerMonth }
           : {}),
+        ...(dto.sessionsAccumulate !== undefined
+          ? { sessionsAccumulate: dto.sessionsAccumulate }
+          : {}),
       },
     });
     return this.findOne(ctx, id);
@@ -557,16 +566,28 @@ export class BarberChargesService {
    *
    * Si está al día, el período nuevo arranca el día siguiente al fin del
    * anterior (no se le pierden días por renovar antes). Si ya venció, arranca
-   * hoy: no se le cobran los días que no vino.
+   * hoy: no se le cobran los días que no vino. Con `startsOn` se escoge el
+   * día (p. ej. conservar el 10 de cada mes aunque pague tarde), pero nunca
+   * antes de que termine el período anterior: dos planes no cubren el mismo día.
    */
   async renew(ctx: TenantContext, id: string, dto: RenewBarberChargeDto) {
     const current = await this.findScoped(ctx, id);
     if (!current.endsOn) {
       throw new BadRequestException('Este cobro no tiene vigencia que renovar');
     }
-    const service = current.serviceId
+    // Por defecto el mismo plan; se puede renovar pasándose a otro.
+    const serviceId = dto.serviceId ?? current.serviceId;
+    if (dto.serviceId) {
+      await this.tenantHelper.assertScopedRecord(
+        'barberService',
+        ctx,
+        dto.serviceId,
+        'Service',
+      );
+    }
+    const service = serviceId
       ? await this.prisma.barberService.findUnique({
-          where: { id: current.serviceId },
+          where: { id: serviceId },
           select: {
             name: true,
             priceCOP: true,
@@ -578,7 +599,13 @@ export class BarberChargesService {
 
     const today = calendarDayCO(new Date());
     const prevEnd = dayOf(current.endsOn)!;
-    const startsOn = prevEnd >= today ? addDays(prevEnd, 1) : today;
+    const startsOn =
+      dto.startsOn ?? (prevEnd >= today ? addDays(prevEnd, 1) : today);
+    if (startsOn <= prevEnd) {
+      throw new BadRequestException(
+        `El plan anterior cubre hasta el ${formatDateCO(`${prevEnd}T12:00:00${CO_UTC_OFFSET}`)}: la renovación arranca después`,
+      );
+    }
     // El largo del período: el del plan; si no hay plan, el del cobro anterior
     // sin los días que se congeló.
     const length =
@@ -591,13 +618,19 @@ export class BarberChargesService {
 
     return this.create(ctx, {
       customerId: current.customerId ?? undefined,
-      serviceId: current.serviceId ?? undefined,
+      serviceId: serviceId ?? undefined,
       concept: service?.name ?? current.concept,
       totalCOP: dto.totalCOP ?? service?.priceCOP ?? current.totalCOP,
+      discountCOP: dto.discountCOP,
       startsOn,
-      endsOn: addDays(startsOn, Math.max(1, length) - 1),
+      endsOn: dto.endsOn ?? addDays(startsOn, Math.max(1, length) - 1),
       sessionsTotal: service?.sessionsIncluded ?? current.sessionsTotal,
-      ...(service ? {} : { sessionsPerMonth: current.sessionsPerMonth }),
+      ...(service
+        ? {}
+        : {
+            sessionsPerMonth: current.sessionsPerMonth,
+            sessionsAccumulate: current.sessionsAccumulate,
+          }),
       dueOn: dto.dueOn,
       note: dto.note,
       payment: dto.payment,
@@ -944,6 +977,11 @@ export class BarberChargesService {
           code: 'NO_SESSIONS',
           message: `Ya usó las ${plan.sessionsTotal} sesiones del paquete`,
         });
+      } else if (plan.sessionsAccumulate && this.planPool(plan)) {
+        reasons.push({
+          code: 'PLAN_SESSIONS_DONE',
+          message: `Ya cumplió las ${this.planPool(plan)!.total} sesiones del plan`,
+        });
       } else if (plan.sessionsPerMonth !== null) {
         reasons.push({
           code: 'MONTHLY_LIMIT',
@@ -953,7 +991,18 @@ export class BarberChargesService {
     }
 
     // Aviso, no problema: con esta sesión se completa el cupo del mes o el paquete.
-    if (covering) {
+    const coveringPool =
+      covering?.sessionsAccumulate === true
+        ? this.planPool(covering, appointmentId)
+        : null;
+    if (covering && coveringPool) {
+      if (coveringPool.used === coveringPool.total - 1) {
+        reasons.push({
+          code: 'LAST_SESSION',
+          message: `Es su última sesión del plan (${coveringPool.total} de ${coveringPool.total})`,
+        });
+      }
+    } else if (covering) {
       if (
         covering.sessionsPerMonth !== null &&
         this.cycleUsage(covering, onDay, appointmentId).used ===
@@ -1013,7 +1062,9 @@ export class BarberChargesService {
         end: usage.end,
         used: usage.used,
         left,
-        available: (!endsOn || start <= endsOn) && left > 0,
+        // Con bolsa acumulada no hay "próximo mes": todo sale de la misma bolsa.
+        available:
+          !plan.sessionsAccumulate && (!endsOn || start <= endsOn) && left > 0,
       };
     }
     const cycle =
@@ -1043,6 +1094,8 @@ export class BarberChargesService {
                 }
               : null,
             perSessionCOP: planDto.perSessionCOP,
+            sessionsAccumulate: planDto.sessionsAccumulate,
+            planSessions: planDto.planSessions,
             // Para "descontar del próximo mes": si el plan llega y queda cupo.
             nextCycle: nextCycle,
           }
@@ -1096,6 +1149,7 @@ export class BarberChargesService {
         months: [],
         totals: { monthsOwed: 0, owedCOP: 0 },
         plan: null,
+        lastPlan: null,
       };
     }
 
@@ -1199,6 +1253,11 @@ export class BarberChargesService {
       for (const c of m.charges)
         if (c.balanceCOP > 0) owedCharges.set(c.id, c.balanceCOP);
     const notCharged = months.filter((m) => m.status === 'NOT_CHARGED');
+    // El plan que se renueva: el de vigencia más reciente.
+    const renewable = plans
+      .filter((p) => p.dto.endsOn)
+      .sort((a, b) => a.dto.endsOn!.localeCompare(b.dto.endsOn!))
+      .pop();
     return {
       customerId,
       anchor: firstStart,
@@ -1209,6 +1268,17 @@ export class BarberChargesService {
         sessionsPerMonth,
         perSessionCOP,
       },
+      lastPlan: renewable
+        ? {
+            chargeId: renewable.dto.id,
+            serviceId: renewable.row.serviceId,
+            concept: renewable.dto.concept,
+            startsOn: renewable.dto.startsOn,
+            endsOn: renewable.dto.endsOn!,
+            totalCOP: renewable.dto.totalCOP,
+            discountCOP: renewable.row.discountCOP,
+          }
+        : null,
       months: months.reverse(),
       totals: {
         monthsOwed: months.filter(
@@ -1807,12 +1877,15 @@ export class BarberChargesService {
     const cycleDay = endsOn && endsOn < today ? endsOn : today;
     const cycle =
       row.sessionsPerMonth !== null ? this.cycleUsage(row, cycleDay) : null;
+    const pool = this.planPool(row);
 
     let membershipState: BarberMembershipState | null = null;
     if (isMembership && !row.voidedAt) {
       if (startsOn && startsOn > today) membershipState = 'UPCOMING';
       else if (endsOn && endsOn < today) membershipState = 'EXPIRED';
       else if (sessionsLeft === 0) membershipState = 'NO_SESSIONS';
+      else if (row.sessionsAccumulate && pool && pool.left === 0)
+        membershipState = 'NO_SESSIONS';
       else membershipState = 'ACTIVE';
     }
 
@@ -1855,6 +1928,10 @@ export class BarberChargesService {
       sessionsLeft,
       /** Cupo por mes de plan y cómo va el mes de hoy. null = sin cupo. */
       sessionsPerMonth: row.sessionsPerMonth,
+      /** true = el cupo es la bolsa de todo el plan, no un tope por mes. */
+      sessionsAccumulate: row.sessionsAccumulate,
+      /** Todo el plan: cupo mensual × meses (2 × 8 = 16), usadas y las que quedan. */
+      planSessions: pool,
       cycle: cycle
         ? {
             start: cycle.start,
@@ -1934,6 +2011,16 @@ export class BarberChargesService {
     ) {
       return 'El paquete ya no tiene sesiones';
     }
+    // Plan acumulado: el límite es la bolsa de todo el plan, no el mes.
+    const pool = charge.sessionsAccumulate
+      ? this.planPool(charge, excludeAppointmentId)
+      : null;
+    if (pool) {
+      if (pool.used >= pool.total) {
+        return `Ya cumplió las ${pool.total} sesiones del plan`;
+      }
+      return null;
+    }
     if (
       charge.sessionsPerMonth !== null &&
       this.cycleUsage(charge, day, excludeAppointmentId).used >=
@@ -1948,6 +2035,38 @@ export class BarberChargesService {
    * Sesiones usadas en el mes de plan que contiene `day`. Una cortesía no
    * cuenta; una "del próximo mes" cuenta en el mes siguiente al suyo.
    */
+  /** Meses de plan entre el inicio y el fin: 26 oct – 25 dic = 2. */
+  private planMonths(charge: ChargeRow): number | null {
+    const startsOn = dayOf(charge.startsOn);
+    const endsOn = dayOf(charge.endsOn);
+    if (!startsOn || !endsOn) return null;
+    const freezes = this.freezesOf(charge);
+    let months = 0;
+    let day = startsOn;
+    while (day <= endsOn && months < 120) {
+      months += 1;
+      day = addDays(planCycle(startsOn, day, freezes).end, 1);
+    }
+    return months;
+  }
+
+  /**
+   * Sesiones de todo el plan: cupo mensual × meses de plan (2 × 8 = 16) y las
+   * usadas (las de cortesía no cuentan). null si el plan no tiene cupo mensual
+   * o fechas. Con `sessionsAccumulate` es EL límite (una bolsa para usar cuando
+   * quiera); sin él es solo informativo: el límite es el de cada mes.
+   */
+  private planPool(charge: ChargeRow, excludeAppointmentId?: string) {
+    if (charge.sessionsPerMonth === null) return null;
+    const months = this.planMonths(charge);
+    if (!months) return null;
+    const used = charge.coveredAppointments.filter(
+      (a) => a.quotaMode !== 'COURTESY' && a.id !== excludeAppointmentId,
+    ).length;
+    const total = charge.sessionsPerMonth * months;
+    return { total, used, left: Math.max(0, total - used), months };
+  }
+
   private cycleUsage(
     charge: ChargeRow,
     day: string,

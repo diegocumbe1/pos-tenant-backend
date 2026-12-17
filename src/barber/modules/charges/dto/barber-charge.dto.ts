@@ -3,6 +3,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsOptional,
@@ -112,6 +113,11 @@ export class CreateBarberChargeDto {
   @Min(1)
   sessionsPerMonth?: number | null;
 
+  // true = las sesiones se acumulan entre meses de plan. Sin dato = el del plan.
+  @IsOptional()
+  @IsBoolean()
+  sessionsAccumulate?: boolean;
+
   // El primer pago, si lo hubo en el mismo momento. Puede ser parcial.
   @IsOptional()
   @ValidateNested()
@@ -174,14 +180,41 @@ export class UpdateBarberChargeDto {
   @IsInt()
   @Min(1)
   sessionsPerMonth?: number | null;
+
+  // true = las sesiones se acumulan entre meses de plan. Sin dato = el del plan.
+  @IsOptional()
+  @IsBoolean()
+  sessionsAccumulate?: boolean;
 }
 
 export class RenewBarberChargeDto {
+  // Renovar con otro plan. Sin dato = el mismo plan del cobro anterior.
+  @IsOptional()
+  @IsString()
+  serviceId?: string;
+
   // Sin dato = el precio actual del plan.
   @IsOptional()
   @IsInt()
   @Min(0)
   totalCOP?: number;
+
+  // Descuento ya restado de `totalCOP`, para el recibo. Sin dato = 0.
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  discountCOP?: number;
+
+  // Desde cuándo corre el período nuevo. Sin dato = el día siguiente al fin
+  // del anterior si sigue vigente, u hoy si ya venció.
+  @IsOptional()
+  @Matches(DAY_RE)
+  startsOn?: string;
+
+  // Hasta cuándo. Sin dato = inicio + la vigencia del plan.
+  @IsOptional()
+  @Matches(DAY_RE)
+  endsOn?: string;
 
   @IsOptional()
   @Matches(DAY_RE)
