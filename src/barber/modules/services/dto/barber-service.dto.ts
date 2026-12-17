@@ -137,6 +137,11 @@ export class CreateBarberServiceDto {
   @Max(1000)
   sessionsPerMonth?: number | null;
 
+  // PLAN con cupo mensual: true = las sesiones se acumulan entre meses.
+  @IsOptional()
+  @IsBoolean()
+  sessionsAccumulate?: boolean;
+
   // CLASS: cupo por clase.
   @IsOptional()
   @IsInt()
@@ -255,6 +260,11 @@ export class UpdateBarberServiceDto {
   @Min(1)
   @Max(1000)
   sessionsPerMonth?: number | null;
+
+  // PLAN con cupo mensual: true = las sesiones se acumulan entre meses.
+  @IsOptional()
+  @IsBoolean()
+  sessionsAccumulate?: boolean;
 
   // CLASS: cupo por clase.
   @IsOptional()

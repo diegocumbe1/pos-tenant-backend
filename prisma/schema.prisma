@@ -485,6 +485,10 @@ model BarberService {
   // PLAN: sesiones por mes de plan (Personalizado = 8/mes). null = sin cupo
   // mensual. El mes arranca el día que arrancó el plan (26 oct → 25 nov).
   sessionsPerMonth     Int?
+  // PLAN de varios meses con cupo mensual: true = las sesiones se acumulan
+  // (2 meses × 8 = 16 para usar cuando quiera dentro de la vigencia); false =
+  // estricto por mes de plan. Lo decide el admin en cada plan.
+  sessionsAccumulate   Boolean  @default(false)
   // CLASS: cuántas personas caben. 1 en todo lo demás.
   capacity             Int      @default(1)
   primaryImageUrl      String?
@@ -790,6 +794,9 @@ model BarberCharge {
   /// Cupo por mes de plan, copiado del servicio al cobrar. null = sin cupo
   /// mensual. Pasado el cupo, la sesión no la cubre el plan: se cobra aparte.
   sessionsPerMonth Int?
+  /// Copiado del plan al cobrar: true = el cupo es la bolsa de todo el plan
+  /// (sessionsPerMonth × meses de plan), no un tope por mes.
+  sessionsAccumulate Boolean @default(false)
   /// Días que se congeló (viaje, lesión). Ya están sumados a `endsOn`; este
   /// número queda para que se vea por qué la vigencia es más larga.
   frozenDays       Int  @default(0)
