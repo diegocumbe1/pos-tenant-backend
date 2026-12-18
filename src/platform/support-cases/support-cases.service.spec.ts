@@ -2,6 +2,12 @@ import { SupportCasesService } from './support-cases.service';
 
 const actor = { id: 'admin-1', name: 'Diego' };
 
+/** Los datos que recibió el primer llamado de un mock de Prisma. */
+function dataOf(mock: jest.Mock): Record<string, unknown> {
+  const calls = mock.mock.calls as Array<[{ data: Record<string, unknown> }]>;
+  return calls[0][0].data;
+}
+
 function build(current: Record<string, unknown>) {
   const tx = {
     supportCase: {
@@ -27,9 +33,9 @@ describe('SupportCasesService.update', () => {
 
     await service.update('c1', { status: 'RESOLVED' }, actor);
 
-    const data = tx.supportCase.update.mock.calls[0][0].data;
+    const data = dataOf(tx.supportCase.update);
     expect(data.resolvedAt).toBeInstanceOf(Date);
-    expect(tx.supportCaseNote.create.mock.calls[0][0].data.body).toBe(
+    expect(dataOf(tx.supportCaseNote.create).body).toBe(
       'Estado: En proceso → Resuelto',
     );
   });
@@ -43,7 +49,7 @@ describe('SupportCasesService.update', () => {
 
     await service.update('c1', { status: 'OPEN' }, actor);
 
-    expect(tx.supportCase.update.mock.calls[0][0].data.resolvedAt).toBeNull();
+    expect(dataOf(tx.supportCase.update).resolvedAt).toBeNull();
   });
 
   it('editar textos sin cambiar estado no deja nota; vacío borra el campo', async () => {
@@ -59,7 +65,7 @@ describe('SupportCasesService.update', () => {
       actor,
     );
 
-    const data = tx.supportCase.update.mock.calls[0][0].data;
+    const data = dataOf(tx.supportCase.update);
     expect(data.diagnosis).toBe('Solo descontaba al enviar a cocina');
     expect(data.summary).toBeNull();
     expect(data.resolution).toBeUndefined();

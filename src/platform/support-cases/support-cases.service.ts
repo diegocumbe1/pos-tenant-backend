@@ -65,14 +65,16 @@ export class SupportCasesService {
       },
       orderBy: { reportedAt: 'desc' },
       take: 500,
+      include: { _count: { select: { notes: true } } },
     });
     const tenants = await this.prisma.tenant.findMany({
       where: { id: { in: [...new Set(cases.map((c) => c.tenantId))] } },
       select: { id: true, name: true, vertical: true },
     });
     const byId = new Map(tenants.map((t) => [t.id, t]));
-    return cases.map((c) => ({
+    return cases.map(({ _count, ...c }) => ({
       ...c,
+      notesCount: _count.notes,
       tenantName: byId.get(c.tenantId)?.name ?? null,
       tenantVertical: byId.get(c.tenantId)?.vertical ?? null,
     }));
