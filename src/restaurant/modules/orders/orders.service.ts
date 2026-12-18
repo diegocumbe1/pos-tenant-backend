@@ -415,167 +415,9 @@ export class OrdersService {
         include: { items: true },
       });
 
-      // Una sola query para TODAS las recetas de los productos pendientes
-      // (antes era un findMany por ítem → N round-trips a la DB).
-      const pendingProductIds = [
-        ...new Set(pendingItems.map((i) => i.productId)),
-      ];
-      const recipeLines = await tx.recipeLine.findMany({
-        where: {
-          tenantId: ctx.tenantId,
-          branchId: ctx.branchId,
-          productId: { in: pendingProductIds },
-        },
-        include: { ingredient: true },
+      await this.consumeStockForItems(tx, ctx, id, pendingItems, {
+        allowNegative: false,
       });
-      const linesByProduct = new Map<string, typeof recipeLines>();
-      for (const line of recipeLines) {
-        const arr = linesByProduct.get(line.productId);
-        if (arr) arr.push(line);
-        else linesByProduct.set(line.productId, [line]);
-      }
-
-      // Cálculo del consumo de stock en memoria (sin tocar la DB). Los saldos
-      // se encadenan por ingrediente igual que antes; las escrituras se hacen
-      // en lote al final.
-      const stockBalances = new Map<string, number>();
-      const ingredientById = new Map<
-        string,
-        (typeof recipeLines)[number]['ingredient']
-      >();
-      const movements: Prisma.StockMovementCreateManyInput[] = [];
-
-      for (const item of pendingItems) {
-        const itemQty = item.qty - item.sentQty;
-        for (const line of linesByProduct.get(item.productId) ?? []) {
-          ingredientById.set(line.ingredientId, line.ingredient);
-
-          const netRequiredInRecipeUnit = convertUnitQuantity(
-            line.quantity * itemQty,
-            line.unit,
-            line.ingredient.recipeUnit,
-            line.ingredient,
-          );
-          const usableRatio =
-            1 - line.ingredient.technicalWastePercentage / 100;
-          if (usableRatio <= 0) {
-            throw new UnprocessableEntityException(
-              `Invalid waste percentage for ingredient ${line.ingredient.name}`,
-            );
-          }
-
-          const grossRequiredInRecipeUnit =
-            netRequiredInRecipeUnit / usableRatio;
-          const grossRequiredInPurchaseUnit = convertUnitQuantity(
-            grossRequiredInRecipeUnit,
-            line.ingredient.recipeUnit,
-            line.ingredient.purchaseUnit,
-            line.ingredient,
-          );
-          const previousStock =
-            stockBalances.get(line.ingredientId) ??
-            line.ingredient.currentStock;
-          const newStock = previousStock - grossRequiredInPurchaseUnit;
-
-          if (newStock < 0) {
-            const round = (n: number) => Math.round(n * 10000) / 10000;
-            const grossPerUnit = grossRequiredInPurchaseUnit / itemQty;
-            const maxPreparables =
-              grossPerUnit > 0 ? Math.floor(previousStock / grossPerUnit) : 0;
-            throw new UnprocessableEntityException({
-              statusCode: 422,
-              error: 'Unprocessable Entity',
-              message: `Insufficient stock for ingredient ${line.ingredient.name}`,
-              stock: {
-                ingredientId: line.ingredientId,
-                ingredientName: line.ingredient.name,
-                available: round(previousStock),
-                requested: round(grossRequiredInPurchaseUnit),
-                unit: line.ingredient.purchaseUnit,
-                maxPreparables,
-              },
-            });
-          }
-
-          stockBalances.set(line.ingredientId, newStock);
-          movements.push({
-            tenantId: ctx.tenantId,
-            branchId: ctx.branchId,
-            ingredientId: line.ingredientId,
-            type: 'CONSUMPTION',
-            quantity: -grossRequiredInPurchaseUnit,
-            previousStock,
-            newStock,
-            orderId: id,
-            notes: `Auto consumption for ${item.name}`,
-            createdBy: ctx.userId,
-            createdByName: ctx.name,
-          });
-        }
-      }
-
-      // Costo de receta congelado por ítem. Se calcula aquí porque `recipeLines`
-      // ya está en memoria (cero queries de lectura extra) y porque este es el
-      // momento en que el insumo se consume de verdad.
-      //
-      // Los ítems se agrupan por costo para escribirlos con un `updateMany` por
-      // valor distinto en vez de uno por ítem: esta transacción está optimizada a
-      // propósito para no hacer N round-trips y no se va a regresar por esto.
-      //
-      // Best-effort: un fallo de costeo no puede impedir que salga la comanda.
-      const itemIdsByCost = new Map<number, string[]>();
-      for (const item of pendingItems) {
-        if (item.unitCostCOP !== null) continue; // ya costeado en un envío previo
-        try {
-          const lines = linesByProduct.get(item.productId) ?? [];
-          const unitCostCOP = productUnitCostCOP(
-            lines.map((line) => ({ line, ingredient: line.ingredient })),
-          );
-          if (unitCostCOP === null) continue; // sin receta → queda null, no 0
-          const bucket = itemIdsByCost.get(unitCostCOP);
-          if (bucket) bucket.push(item.id);
-          else itemIdsByCost.set(unitCostCOP, [item.id]);
-        } catch (error) {
-          this.logger.warn(
-            `No se pudo costear el ítem ${item.id} (${item.name}): ${
-              error instanceof Error ? error.message : 'error desconocido'
-            }`,
-          );
-        }
-      }
-      for (const [unitCostCOP, ids] of itemIdsByCost) {
-        await tx.orderItem.updateMany({
-          where: { id: { in: ids } },
-          data: { unitCostCOP },
-        });
-      }
-
-      // Movimientos de stock en un solo insert.
-      if (movements.length > 0) {
-        await tx.stockMovement.createMany({ data: movements });
-      }
-
-      // Un update por ingrediente distinto con su saldo final.
-      //
-      // Vender NO cambia el costo unitario: sale valor y unidades en la misma
-      // proporción. Antes aquí se dividía `totalPurchaseCost` (que nunca bajaba)
-      // por el stock restante, y el costo se inflaba con cada venta.
-      for (const [ingredientId, newStock] of stockBalances) {
-        const ingredient = ingredientById.get(ingredientId)!;
-        const valuation = valueIngredientAt(ingredient, newStock);
-
-        await tx.ingredient.update({
-          where: { id: ingredientId },
-          data: {
-            currentStock: newStock,
-            grossStockQuantity: newStock,
-            netUsableQuantity: valuation.netUsableQuantity,
-            totalPurchaseCost: valuation.totalPurchaseCost,
-            grossUnitCost: valuation.grossUnitCost,
-            netUnitCost: valuation.netUnitCost,
-          },
-        });
-      }
 
       // Marcar como enviados los ítems pendientes.
       for (const item of pendingItems) {
@@ -1274,18 +1116,42 @@ export class OrdersService {
     }
     const terminalId = dto.terminalId ?? order.terminalId;
 
-    // Costo de la orden: suma de los costos congelados al enviar a cocina.
-    // Se deja en null si NINGÚN ítem tiene costo — null es "no sabemos", y esa
-    // distinción es la que permite a finanzas reportar cobertura en vez de
-    // inventar un margen sobre un costo cero.
-    const costedItems = order.items.filter((i) => i.unitCostCOP !== null);
-    const costCOP =
-      costedItems.length > 0
-        ? costedItems.reduce((sum, i) => sum + i.unitCostCOP! * i.qty, 0)
-        : null;
-
     const closedAt = new Date();
     await this.prisma.$transaction(async (tx) => {
+      // Lo que se cobra sin haber pasado por cocina también sale del inventario
+      // (ver consumeStockForItems). Se relee dentro de la transacción para no
+      // descontar dos veces si un envío a cocina entra en el mismo instante.
+      const items = await tx.orderItem.findMany({ where: { orderId: id } });
+      const pendingItems = items.filter((i) => i.qty > i.sentQty);
+      const unitCostByItemId = await this.consumeStockForItems(
+        tx,
+        ctx,
+        id,
+        pendingItems,
+        { allowNegative: true, noteSuffix: ' (al cobrar)' },
+      );
+      for (const item of pendingItems) {
+        await tx.orderItem.update({
+          where: { id: item.id },
+          data: { sentQty: item.qty },
+        });
+      }
+
+      // Costo de la orden: suma de los costos congelados al consumir el
+      // insumo. Se deja en null si NINGÚN ítem tiene costo — null es "no
+      // sabemos", y esa distinción es la que permite a finanzas reportar
+      // cobertura en vez de inventar un margen sobre un costo cero.
+      const costed = items
+        .map((i) => ({
+          qty: i.qty,
+          unitCostCOP: i.unitCostCOP ?? unitCostByItemId.get(i.id) ?? null,
+        }))
+        .filter((i) => i.unitCostCOP !== null);
+      const costCOP =
+        costed.length > 0
+          ? costed.reduce((sum, i) => sum + i.unitCostCOP! * i.qty, 0)
+          : null;
+
       await tx.order.update({
         where: { id },
         data: {
@@ -1314,6 +1180,12 @@ export class OrdersService {
             terminalId: terminalId ?? null,
             cashSessionId: dto.cashSessionId ?? null,
             paymentSplitIds: paymentSplits.map((split) => split.id),
+            // Ítems que no pasaron por cocina y descontaron inventario al cobrar.
+            consumedOnClose: pendingItems.map((item) => ({
+              productId: item.productId,
+              name: item.name,
+              qty: item.qty - item.sentQty,
+            })),
           },
         },
         tx,
@@ -1710,6 +1582,202 @@ export class OrdersService {
       }
     }
     return [...byProduct.values()];
+  }
+
+  /**
+   * Descuenta del inventario las unidades pendientes (`qty - sentQty`) de los
+   * ítems según su receta, y congela el costo de receta de los que aún no lo
+   * tienen. Devuelve el costo unitario por ítem para quien lo necesite.
+   *
+   * Lo usan dos caminos, y los dos tienen que descontar:
+   * - Enviar a cocina (`allowNegative: false`): si no alcanza el insumo, no sale
+   *   la comanda — todavía no se preparó nada.
+   * - Cobrar (`allowNegative: true`): lo que se cobra sin haber pasado por
+   *   cocina (bebidas, empaque, venta de mostrador, o algo que se sumó después
+   *   del último envío) ya se entregó. Antes no descontaba nada y el inventario
+   *   quedaba por encima del físico (Ruta 43, dic-2026: ~1 de cada 4 unidades
+   *   cobradas en una semana). Al cobrar no se bloquea por falta de stock: la
+   *   venta ya ocurrió, y un saldo negativo es la señal honesta de que el conteo
+   *   está desfasado.
+   */
+  private async consumeStockForItems(
+    tx: Prisma.TransactionClient,
+    ctx: TenantContext,
+    orderId: string,
+    pendingItems: Array<{
+      id: string;
+      productId: string;
+      name: string;
+      qty: number;
+      sentQty: number;
+      unitCostCOP: number | null;
+    }>,
+    options: { allowNegative: boolean; noteSuffix?: string },
+  ): Promise<Map<string, number>> {
+    const unitCostByItemId = new Map<string, number>();
+    if (pendingItems.length === 0) return unitCostByItemId;
+
+    // Una sola query para TODAS las recetas de los productos pendientes
+    // (antes era un findMany por ítem → N round-trips a la DB).
+    const pendingProductIds = [
+      ...new Set(pendingItems.map((i) => i.productId)),
+    ];
+    const recipeLines = await tx.recipeLine.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        productId: { in: pendingProductIds },
+      },
+      include: { ingredient: true },
+    });
+    const linesByProduct = new Map<string, typeof recipeLines>();
+    for (const line of recipeLines) {
+      const arr = linesByProduct.get(line.productId);
+      if (arr) arr.push(line);
+      else linesByProduct.set(line.productId, [line]);
+    }
+
+    // Cálculo del consumo de stock en memoria (sin tocar la DB). Los saldos
+    // se encadenan por ingrediente; las escrituras se hacen en lote al final.
+    const stockBalances = new Map<string, number>();
+    const ingredientById = new Map<
+      string,
+      (typeof recipeLines)[number]['ingredient']
+    >();
+    const movements: Prisma.StockMovementCreateManyInput[] = [];
+
+    for (const item of pendingItems) {
+      const itemQty = item.qty - item.sentQty;
+      if (itemQty <= 0) continue;
+      for (const line of linesByProduct.get(item.productId) ?? []) {
+        ingredientById.set(line.ingredientId, line.ingredient);
+
+        const netRequiredInRecipeUnit = convertUnitQuantity(
+          line.quantity * itemQty,
+          line.unit,
+          line.ingredient.recipeUnit,
+          line.ingredient,
+        );
+        const usableRatio = 1 - line.ingredient.technicalWastePercentage / 100;
+        if (usableRatio <= 0) {
+          throw new UnprocessableEntityException(
+            `Invalid waste percentage for ingredient ${line.ingredient.name}`,
+          );
+        }
+
+        const grossRequiredInRecipeUnit = netRequiredInRecipeUnit / usableRatio;
+        const grossRequiredInPurchaseUnit = convertUnitQuantity(
+          grossRequiredInRecipeUnit,
+          line.ingredient.recipeUnit,
+          line.ingredient.purchaseUnit,
+          line.ingredient,
+        );
+        const previousStock =
+          stockBalances.get(line.ingredientId) ?? line.ingredient.currentStock;
+        const newStock = previousStock - grossRequiredInPurchaseUnit;
+
+        if (newStock < 0 && !options.allowNegative) {
+          const round = (n: number) => Math.round(n * 10000) / 10000;
+          const grossPerUnit = grossRequiredInPurchaseUnit / itemQty;
+          const maxPreparables =
+            grossPerUnit > 0 ? Math.floor(previousStock / grossPerUnit) : 0;
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            message: `Insufficient stock for ingredient ${line.ingredient.name}`,
+            stock: {
+              ingredientId: line.ingredientId,
+              ingredientName: line.ingredient.name,
+              available: round(previousStock),
+              requested: round(grossRequiredInPurchaseUnit),
+              unit: line.ingredient.purchaseUnit,
+              maxPreparables,
+            },
+          });
+        }
+
+        stockBalances.set(line.ingredientId, newStock);
+        movements.push({
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          ingredientId: line.ingredientId,
+          type: 'CONSUMPTION',
+          quantity: -grossRequiredInPurchaseUnit,
+          previousStock,
+          newStock,
+          orderId,
+          notes: `Auto consumption for ${item.name}${options.noteSuffix ?? ''}`,
+          createdBy: ctx.userId,
+          createdByName: ctx.name,
+        });
+      }
+    }
+
+    // Costo de receta congelado por ítem. Se calcula aquí porque `recipeLines`
+    // ya está en memoria (cero queries de lectura extra) y porque este es el
+    // momento en que el insumo se consume de verdad.
+    //
+    // Los ítems se agrupan por costo para escribirlos con un `updateMany` por
+    // valor distinto en vez de uno por ítem: esta transacción está optimizada a
+    // propósito para no hacer N round-trips y no se va a regresar por esto.
+    //
+    // Best-effort: un fallo de costeo no puede impedir que salga la comanda.
+    const itemIdsByCost = new Map<number, string[]>();
+    for (const item of pendingItems) {
+      if (item.unitCostCOP !== null) continue; // ya costeado en un envío previo
+      try {
+        const lines = linesByProduct.get(item.productId) ?? [];
+        const unitCostCOP = productUnitCostCOP(
+          lines.map((line) => ({ line, ingredient: line.ingredient })),
+        );
+        if (unitCostCOP === null) continue; // sin receta → queda null, no 0
+        unitCostByItemId.set(item.id, unitCostCOP);
+        const bucket = itemIdsByCost.get(unitCostCOP);
+        if (bucket) bucket.push(item.id);
+        else itemIdsByCost.set(unitCostCOP, [item.id]);
+      } catch (error) {
+        this.logger.warn(
+          `No se pudo costear el ítem ${item.id} (${item.name}): ${
+            error instanceof Error ? error.message : 'error desconocido'
+          }`,
+        );
+      }
+    }
+    for (const [unitCostCOP, ids] of itemIdsByCost) {
+      await tx.orderItem.updateMany({
+        where: { id: { in: ids } },
+        data: { unitCostCOP },
+      });
+    }
+
+    // Movimientos de stock en un solo insert.
+    if (movements.length > 0) {
+      await tx.stockMovement.createMany({ data: movements });
+    }
+
+    // Un update por ingrediente distinto con su saldo final.
+    //
+    // Vender NO cambia el costo unitario: sale valor y unidades en la misma
+    // proporción. Antes aquí se dividía `totalPurchaseCost` (que nunca bajaba)
+    // por el stock restante, y el costo se inflaba con cada venta.
+    for (const [ingredientId, newStock] of stockBalances) {
+      const ingredient = ingredientById.get(ingredientId)!;
+      const valuation = valueIngredientAt(ingredient, newStock);
+
+      await tx.ingredient.update({
+        where: { id: ingredientId },
+        data: {
+          currentStock: newStock,
+          grossStockQuantity: newStock,
+          netUsableQuantity: valuation.netUsableQuantity,
+          totalPurchaseCost: valuation.totalPurchaseCost,
+          grossUnitCost: valuation.grossUnitCost,
+          netUnitCost: valuation.netUnitCost,
+        },
+      });
+    }
+
+    return unitCostByItemId;
   }
 
   /**
