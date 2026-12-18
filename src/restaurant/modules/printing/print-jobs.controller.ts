@@ -56,8 +56,12 @@ export class PrintJobsController {
 
   @Get('pending')
   @RequirePermissions('restaurant:print:read')
-  findPending(@CurrentTenant() ctx: TenantContext) {
-    return this.printJobsService.findPending(ctx);
+  @ApiQuery({ name: 'connection', required: false, enum: ['USB'] })
+  findPending(
+    @CurrentTenant() ctx: TenantContext,
+    @Query('connection') connection?: string,
+  ) {
+    return this.printJobsService.findPending(ctx, connection);
   }
 
   @Post(':id/ack')

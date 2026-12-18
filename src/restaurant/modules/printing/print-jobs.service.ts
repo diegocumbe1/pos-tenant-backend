@@ -43,6 +43,30 @@ const PENDING_PAGE_SIZE = 50;
 /** Frecuencia máxima del mantenimiento best-effort disparado por el polling. */
 const MAINTENANCE_INTERVAL_MS = 5 * 60_000;
 const EXPIRED_REASON = 'EXPIRED_TTL';
+/**
+ * Una impresora USB (WebUSB) solo recibe jobs de la cola mientras un navegador
+ * con el cable conectado reporte que la tiene viva ("este equipo imprime lo que
+ * envíen los demás"). Sin ese latido reciente sigue como antes: NO_ACTIVE_PRINTER
+ * y el front cae a la vista previa.
+ */
+const USB_RELAY_WINDOW_MS = 90_000;
+
+/** Impresoras a las que se puede mandar un job: LAN/agente, o USB con relevo vivo. */
+function routablePrinterWhere(): Prisma.PrinterWhereInput {
+  return {
+    OR: [
+      {
+        connection: {
+          in: [PrinterConnection.NETWORK, PrinterConnection.AGENT],
+        },
+      },
+      {
+        connection: PrinterConnection.USB,
+        lastSeenAt: { gte: new Date(Date.now() - USB_RELAY_WINDOW_MS) },
+      },
+    ],
+  };
+}
 
 export interface EnqueueParams {
   tenantId: string;
@@ -93,15 +117,22 @@ export class PrintJobsService {
    * Solo devuelve los encolados dentro de la ventana `PENDING_TTL_MS`: lo más
    * viejo se considera caducado y nunca se imprime. Aprovecha el poll para
    * lanzar el mantenimiento (caducar + purgar) sin depender de un cron.
+   *
+   * `connection=USB` es el poll del navegador que hace de relevo USB; sin él
+   * (el agente) se excluyen los jobs USB, que el agente no sabe imprimir.
    */
-  async findPending(ctx: TenantContext) {
+  async findPending(ctx: TenantContext, connection?: string) {
     void this.runMaintenance();
+    const usbOnly = connection === PrinterConnection.USB;
     const jobs = await this.prisma.printJob.findMany({
       where: {
         tenantId: ctx.tenantId,
         branchId: ctx.branchId,
         status: PrintJobStatus.QUEUED,
         createdAt: { gte: new Date(Date.now() - PENDING_TTL_MS) },
+        printer: usbOnly
+          ? { connection: PrinterConnection.USB }
+          : { connection: { not: PrinterConnection.USB } },
       },
       take: PENDING_PAGE_SIZE,
       include: {
@@ -313,7 +344,7 @@ export class PrintJobsService {
           tenantId,
           branchId,
           isActive: true,
-          connection: { in: [PrinterConnection.NETWORK, PrinterConnection.AGENT] },
+          ...routablePrinterWhere(),
         },
         select: { id: true },
       });
@@ -343,9 +374,7 @@ export class PrintJobsService {
     const jobs: PrintJob[] = [];
     for (const printer of printers) {
       const documentId =
-        printers.length > 1
-          ? `${document.id}:${printer.id}`
-          : document.id;
+        printers.length > 1 ? `${document.id}:${printer.id}` : document.id;
       jobs.push(
         await this.upsertJob({
           tenantId,
@@ -372,7 +401,7 @@ export class PrintJobsService {
         branchId,
         target,
         isActive: true,
-        connection: { in: [PrinterConnection.NETWORK, PrinterConnection.AGENT] },
+        ...routablePrinterWhere(),
       },
       select: { id: true },
     });
@@ -384,7 +413,7 @@ export class PrintJobsService {
         branchId,
         target: PrinterTarget.DEFAULT,
         isActive: true,
-        connection: { in: [PrinterConnection.NETWORK, PrinterConnection.AGENT] },
+        ...routablePrinterWhere(),
       },
       select: { id: true },
     });

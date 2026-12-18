@@ -488,7 +488,10 @@ async function loop(fn, everyMs, label) {
     try {
       await fn();
     } catch (e) {
-      log(`${label} error:`, e?.message ?? e);
+      // "fetch failed" solo no dice nada: la causa real (ENOTFOUND = DNS,
+      // ETIMEDOUT/ECONNRESET = red, certificado = TLS) viene en e.cause.
+      const cause = e?.cause?.code ?? e?.cause?.message;
+      log(`${label} error:`, e?.message ?? e, cause ? `(${cause})` : '');
     }
     await new Promise((r) => setTimeout(r, everyMs));
   }
