@@ -154,7 +154,10 @@ export class OrdersService {
                     name: productMap.get(i.productId)!.name,
                     qty: i.qty,
                     sentQty: 0,
-                    ...this.itemOptionData(i, productMap.get(i.productId)!.priceCOP),
+                    ...this.itemOptionData(
+                      i,
+                      productMap.get(i.productId)!.priceCOP,
+                    ),
                   })),
                 }
               : undefined,
@@ -284,7 +287,10 @@ export class OrdersService {
             name: productMap.get(item.productId)!.name,
             qty: item.qty,
             sentQty: 0,
-            ...this.itemOptionData(item, productMap.get(item.productId)!.priceCOP),
+            ...this.itemOptionData(
+              item,
+              productMap.get(item.productId)!.priceCOP,
+            ),
           })),
         });
       }
@@ -304,7 +310,13 @@ export class OrdersService {
         });
       }
 
-      await this.orderEvents.ensureOpened(ctx.tenantId, id, order.createdAt, tx, ctx);
+      await this.orderEvents.ensureOpened(
+        ctx.tenantId,
+        id,
+        order.createdAt,
+        tx,
+        ctx,
+      );
 
       // Eventos (added/updated) en un solo createMany.
       await this.orderEvents.recordMany(
@@ -1139,7 +1151,11 @@ export class OrdersService {
     return this.findOne(ctx, orderId);
   }
 
-  async requestPayment(ctx: TenantContext, id: string, dto: RegisterPaymentDto) {
+  async requestPayment(
+    ctx: TenantContext,
+    id: string,
+    dto: RegisterPaymentDto,
+  ) {
     const order = await this.assertOpenOrder(id, ctx.tenantId);
     const totalContributions = dto.contributions.reduce(
       (sum, c) => sum + c.amount,
@@ -1390,71 +1406,12 @@ export class OrdersService {
     const voidType = dto.voidType ?? 'other';
     let restoredStockMovements = 0;
     await this.prisma.$transaction(async (tx) => {
-      const consumedMovements = await tx.stockMovement.findMany({
-        where: {
-          tenantId: ctx.tenantId,
-          branchId: ctx.branchId,
-          orderId: id,
-          type: 'CONSUMPTION',
-        },
-        include: { ingredient: true },
-        orderBy: { createdAt: 'asc' },
-      });
-      const stockBalances = new Map<string, number>();
-      const ingredientById = new Map<
-        string,
-        (typeof consumedMovements)[number]['ingredient']
-      >();
-      const reversalMovements: Prisma.StockMovementCreateManyInput[] = [];
-
-      for (const movement of consumedMovements) {
-        if (movement.quantity >= 0) continue;
-        const restoreQuantity = Math.abs(movement.quantity);
-        const previousStock =
-          stockBalances.get(movement.ingredientId) ??
-          movement.ingredient.currentStock;
-        const newStock = previousStock + restoreQuantity;
-
-        stockBalances.set(movement.ingredientId, newStock);
-        ingredientById.set(movement.ingredientId, movement.ingredient);
-        reversalMovements.push({
-          tenantId: ctx.tenantId,
-          branchId: ctx.branchId,
-          ingredientId: movement.ingredientId,
-          type: 'VOID_REVERSAL',
-          quantity: restoreQuantity,
-          previousStock,
-          newStock,
-          orderId: id,
-          notes: `Reversal for voided order ${id}`,
-          createdBy: ctx.userId,
-          createdByName: dto.byUserName ?? ctx.name,
-        });
-      }
-
-      if (reversalMovements.length > 0) {
-        await tx.stockMovement.createMany({ data: reversalMovements });
-        restoredStockMovements = reversalMovements.length;
-      }
-
-      // El stock vuelve a entrar al costo vigente (no trae precio propio: es una
-      // reversión, no una compra), así que el costo unitario no se mueve.
-      for (const [ingredientId, newStock] of stockBalances) {
-        const ingredient = ingredientById.get(ingredientId)!;
-        const valuation = valueIngredientAt(ingredient, newStock);
-
-        await tx.ingredient.update({
-          where: { id: ingredientId },
-          data: {
-            currentStock: newStock,
-            grossStockQuantity: newStock,
-            netUsableQuantity: valuation.netUsableQuantity,
-            totalPurchaseCost: valuation.totalPurchaseCost,
-            grossUnitCost: valuation.grossUnitCost,
-            netUnitCost: valuation.netUnitCost,
-          },
-        });
-      }
+      restoredStockMovements = await this.restoreConsumedStock(
+        tx,
+        ctx,
+        id,
+        dto.byUserName ?? ctx.name,
+      );
 
       await tx.order.update({
         where: { id },
@@ -1531,6 +1488,156 @@ export class OrdersService {
     };
   }
 
+  /**
+   * Anula una venta YA COBRADA Y CERRADA. Solo el dueño, con motivo obligatorio.
+   *
+   * - La orden queda VOIDED: sale de Ventas, y Finanzas deja de contar sus pagos
+   *   (los pagos se conservan como registro; el filtro está en finance.service).
+   * - El inventario que consumió vuelve (VOID_REVERSAL), igual que anular mesa.
+   * - Caja: si el turno donde entró la venta sigue abierto, se registra la
+   *   devolución (REFUND) por medio de pago, así el arqueo cuadra. Si ese turno ya
+   *   se cerró, no se toca (el arqueo de ese día ya pasó) y se avisa.
+   * - Queda en la bitácora (evento VOIDED con el detalle y quién lo hizo).
+   */
+  async voidClosedOrder(ctx: TenantContext, id: string, dto: VoidOrderDto) {
+    if (!ctx.isRoot && ctx.roleCode !== 'OWNER') {
+      throw new ForbiddenException(
+        'Solo el dueño puede anular una venta cerrada.',
+      );
+    }
+    const order = await this.prisma.order.findFirst({
+      where: {
+        id,
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        status: 'CLOSED',
+      },
+      include: {
+        items: true,
+        paymentSplits: { include: { contributions: true } },
+      },
+    });
+    if (!order) {
+      throw new NotFoundException(
+        'La venta no existe, no es de esta sede o ya estaba anulada.',
+      );
+    }
+
+    const voidedAt = new Date();
+    const voidType = dto.voidType ?? 'other';
+    const byName = dto.byUserName ?? ctx.name;
+    const paidCOP = order.paymentSplits.reduce(
+      (sum, ps) => sum + ps.totalCOP,
+      0,
+    );
+    let restoredStockMovements = 0;
+
+    await this.prisma.$transaction(async (tx) => {
+      restoredStockMovements = await this.restoreConsumedStock(
+        tx,
+        ctx,
+        id,
+        byName,
+      );
+
+      // Solo cambia el estado: closedAt, totales y pagos quedan como registro.
+      await tx.order.update({ where: { id }, data: { status: 'VOIDED' } });
+
+      await this.orderEvents.record(
+        {
+          tenantId: ctx.tenantId,
+          orderId: id,
+          actor: ctx,
+          type: 'VOIDED' as OrderEventType,
+          at: voidedAt,
+          note: dto.reason,
+          metadata: {
+            voidType,
+            wasClosed: true,
+            byUserId: ctx.userId ?? null,
+            byUserName: byName ?? null,
+            originalTotalCOP: order.totalCOP,
+            paidCOP,
+            closedAt: order.closedAt?.toISOString() ?? null,
+            paymentSplitIds: order.paymentSplits.map((ps) => ps.id),
+            items: order.items.map((item) => ({
+              productId: item.productId,
+              name: item.name,
+              qty: item.qty,
+              priceCOP: item.priceCOP,
+            })),
+            restoredStockMovements,
+          },
+        },
+        tx,
+      );
+
+      if (voidType === 'claim') {
+        await tx.orderClaim.create({
+          data: {
+            tenantId: ctx.tenantId,
+            orderId: id,
+            description: dto.reason,
+            severity: 'MEDIUM',
+            byUserId: ctx.userId ?? null,
+            byUserName: byName ?? null,
+          },
+        });
+      }
+    }, ORDER_TX_OPTIONS);
+
+    // Caja: devolución en el turno donde entró la venta, si sigue abierto.
+    let cashRefunded = false;
+    let cashSessionClosed = false;
+    try {
+      const saleMovements = await this.prisma.cashMovement.findMany({
+        where: {
+          type: CashMovementType.SALE,
+          reference: id,
+          session: { tenantId: ctx.tenantId, branchId: ctx.branchId },
+        },
+        include: { session: { select: { id: true, status: true } } },
+      });
+      const open = saleMovements.filter((m) => m.session.status === 'OPEN');
+      cashSessionClosed = saleMovements.some(
+        (m) => m.session.status !== 'OPEN',
+      );
+      if (open.length > 0) {
+        await this.prisma.cashMovement.createMany({
+          data: open.map((m) => ({
+            sessionId: m.sessionId,
+            type: CashMovementType.REFUND,
+            method: m.method,
+            amount: m.amount,
+            reference: id,
+            createdByUserId: ctx.userId,
+          })),
+        });
+        cashRefunded = true;
+      }
+    } catch {
+      // La anulación ya quedó; la caja se puede ajustar a mano si esto falla.
+    }
+
+    // Que el agente / relevo no imprima nada pendiente de esta orden.
+    try {
+      await this.printJobs.cancelByOrder(ctx, id, 'Venta anulada');
+    } catch {
+      /* best-effort */
+    }
+
+    return {
+      id,
+      status: 'VOIDED',
+      voidType,
+      reason: dto.reason,
+      paidCOP,
+      restoredStockMovements,
+      cashRefunded,
+      cashSessionClosed,
+    };
+  }
+
   private normalizePaymentContributions(
     contributions: RegisterPaymentDto['contributions'],
   ) {
@@ -1603,6 +1710,85 @@ export class OrdersService {
       }
     }
     return [...byProduct.values()];
+  }
+
+  /**
+   * Devuelve al inventario lo que la orden consumió (movimientos CONSUMPTION) con
+   * un VOID_REVERSAL por movimiento. Lo usan anular mesa abierta y anular venta
+   * cerrada. Devuelve cuántos movimientos revirtió.
+   */
+  private async restoreConsumedStock(
+    tx: Prisma.TransactionClient,
+    ctx: TenantContext,
+    id: string,
+    byName: string,
+  ): Promise<number> {
+    const consumedMovements = await tx.stockMovement.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        orderId: id,
+        type: 'CONSUMPTION',
+      },
+      include: { ingredient: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const stockBalances = new Map<string, number>();
+    const ingredientById = new Map<
+      string,
+      (typeof consumedMovements)[number]['ingredient']
+    >();
+    const reversalMovements: Prisma.StockMovementCreateManyInput[] = [];
+
+    for (const movement of consumedMovements) {
+      if (movement.quantity >= 0) continue;
+      const restoreQuantity = Math.abs(movement.quantity);
+      const previousStock =
+        stockBalances.get(movement.ingredientId) ??
+        movement.ingredient.currentStock;
+      const newStock = previousStock + restoreQuantity;
+
+      stockBalances.set(movement.ingredientId, newStock);
+      ingredientById.set(movement.ingredientId, movement.ingredient);
+      reversalMovements.push({
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        ingredientId: movement.ingredientId,
+        type: 'VOID_REVERSAL',
+        quantity: restoreQuantity,
+        previousStock,
+        newStock,
+        orderId: id,
+        notes: `Reversal for voided order ${id}`,
+        createdBy: ctx.userId,
+        createdByName: byName,
+      });
+    }
+
+    if (reversalMovements.length > 0) {
+      await tx.stockMovement.createMany({ data: reversalMovements });
+    }
+
+    // El stock vuelve a entrar al costo vigente (no trae precio propio: es una
+    // reversión, no una compra), así que el costo unitario no se mueve.
+    for (const [ingredientId, newStock] of stockBalances) {
+      const ingredient = ingredientById.get(ingredientId)!;
+      const valuation = valueIngredientAt(ingredient, newStock);
+
+      await tx.ingredient.update({
+        where: { id: ingredientId },
+        data: {
+          currentStock: newStock,
+          grossStockQuantity: newStock,
+          netUsableQuantity: valuation.netUsableQuantity,
+          totalPurchaseCost: valuation.totalPurchaseCost,
+          grossUnitCost: valuation.grossUnitCost,
+          netUnitCost: valuation.netUnitCost,
+        },
+      });
+    }
+
+    return reversalMovements.length;
   }
 
   private async recordCashSale(
@@ -1714,7 +1900,9 @@ export class OrdersService {
       notes: notes && notes.length > 0 ? notes : null,
       additions: additions.length > 0 ? additions : Prisma.DbNull,
       modifiers:
-        modifiers.length > 0 ? (modifiers as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
+        modifiers.length > 0
+          ? (modifiers as unknown as Prisma.InputJsonValue)
+          : Prisma.DbNull,
     };
   }
 
@@ -1769,5 +1957,4 @@ export class OrdersService {
       })),
     };
   }
-
 }

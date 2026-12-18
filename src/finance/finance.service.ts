@@ -255,7 +255,9 @@ export class FinanceService {
         ? this.prisma.paymentSplit.findMany({
             where: {
               tenantId: ctx.tenantId,
-              order: { branchId: ctx.branchId },
+              // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
+              // pero no cuentan como ingreso.
+              order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
               paidAt: { gte: range.from, lte: range.to },
             },
             include: {
@@ -1254,7 +1256,9 @@ export class FinanceService {
           ? this.prisma.paymentSplit.findMany({
               where: {
                 tenantId: ctx.tenantId,
-                order: { branchId: ctx.branchId },
+                // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
+              // pero no cuentan como ingreso.
+              order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
                 paidAt: window,
               },
               select: {
@@ -1831,7 +1835,9 @@ export class FinanceService {
         ? this.prisma.paymentSplit.aggregate({
             where: {
               tenantId: ctx.tenantId,
-              order: { branchId: ctx.branchId },
+              // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
+              // pero no cuentan como ingreso.
+              order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
               paidAt: { gte: from, lt: to },
             },
             _sum: { totalCOP: true },

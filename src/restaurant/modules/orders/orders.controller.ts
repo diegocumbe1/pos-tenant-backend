@@ -104,4 +104,14 @@ export class OrdersController {
   ) {
     return this.ordersService.voidOrder(ctx, id, dto);
   }
+
+  /** Anular una venta ya cobrada y cerrada. Solo el dueño (lo valida el servicio). */
+  @Patch(':id/void-closed')
+  voidClosedOrder(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: VoidOrderDto,
+  ) {
+    return this.ordersService.voidClosedOrder(ctx, id, dto);
+  }
 }
