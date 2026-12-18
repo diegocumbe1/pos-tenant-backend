@@ -15,6 +15,7 @@ import {
 } from '../platform/alerts/platform-push';
 import { PlatformService } from '../platform/platform.service';
 import { PlanPricingService } from '../platform/pricing/plan-pricing.service';
+import { lockedMonthlyCOPAt } from '../platform/pricing/subscription-price';
 import { normalizePhone } from '../platform-messaging/phone.util';
 import {
   PLATFORM_BRANCH_ID,
@@ -305,6 +306,7 @@ export class PaymentProofsService {
         subscription: {
           select: {
             agreedPriceLockedAt: true,
+            discountEndsAt: true,
             agreedPriceCOP: true,
             priceCOP: true,
           },
@@ -312,9 +314,8 @@ export class PaymentProofsService {
       },
     });
     const sub = tenant?.subscription;
-    const locked = sub?.agreedPriceLockedAt
-      ? (sub.agreedPriceCOP ?? sub.priceCOP)
-      : null;
+    // Solo si la vigencia del precio pactado sigue en pie hoy.
+    const locked = lockedMonthlyCOPAt(sub, new Date());
     if (!tenant?.vertical?.code) return locked ?? sub?.priceCOP ?? null;
     try {
       const q = await this.pricing.quoteCharge({

@@ -57,7 +57,11 @@ import {
 import { PlanPricingService, usdToCop } from './pricing/plan-pricing.service';
 import { PlanFeaturesService } from './plans/plan-features.service';
 import { countAssistantQueriesThisMonth } from '../assistant/telemetry/assistant-quota.service';
-import { syncUnlockedSubscriptionPrices } from './pricing/subscription-price';
+import {
+  isPriceLockedAt,
+  lockedMonthlyCOPAt,
+  syncUnlockedSubscriptionPrices,
+} from './pricing/subscription-price';
 
 type SubscriptionAction = 'activate' | 'suspend' | 'cancel';
 type PlatformGoalMetric =
@@ -1139,6 +1143,24 @@ export class PlatformService {
           discountApprovedBy: dto.followListPrice
             ? null
             : dto.discountApprovedBy,
+          // Tipo y vigencia del precio pactado. 'YYYY-MM-DD' = día Colombia; la
+          // vigencia cubre todo ese día. null borra la fecha (permanente).
+          // "Seguir la tarifa" quita el descuento entero.
+          discountKind: dto.followListPrice ? null : dto.discountKind,
+          discountStartsAt: dto.followListPrice
+            ? null
+            : dto.discountStartsAt
+              ? dayStartCO(dto.discountStartsAt)
+              : dto.discountKind && !existing?.discountStartsAt
+                ? new Date()
+                : undefined,
+          discountEndsAt: dto.followListPrice
+            ? null
+            : dto.discountEndsAt === null
+              ? null
+              : dto.discountEndsAt
+                ? dayEndCO(dto.discountEndsAt)
+                : undefined,
         },
       });
       void sub;
@@ -1282,10 +1304,9 @@ export class PlatformService {
           verticalCode: tenant.vertical.code,
           planCode: tenant.plan,
           termMonths: dto.termMonths,
-          // Igual que el cobro por link: solo un precio FIJADO por el admin manda.
-          agreedMonthlyCOP: sub?.agreedPriceLockedAt
-            ? (sub.agreedPriceCOP ?? sub.priceCOP)
-            : null,
+          // Igual que el cobro por link: solo un precio FIJADO por el admin
+          // manda, y solo si su vigencia cubre el periodo que se paga.
+          agreedMonthlyCOP: lockedMonthlyCOPAt(sub, periodStart),
           at: paidAt,
         });
         tariff = {
@@ -3323,8 +3344,13 @@ export class PlatformService {
     // lista): se respeta. Las suscripciones legacy sin lista (precio heredado
     // de `Plan.priceCOP`) no cuentan como descuento: ese número nunca lo
     // decidió nadie.
+    // Un descuento con la vigencia vencida ya no cuenta: el plan nuevo va a
+    // la tarifa.
+    const discountExpired =
+      existing?.discountEndsAt != null && existing.discountEndsAt < new Date();
     const hadDiscount =
       existing != null &&
+      !discountExpired &&
       (existing.agreedPriceLockedAt != null ||
         (existing.listPriceCOP != null &&
           existing.agreedPriceCOP != null &&
@@ -3517,8 +3543,17 @@ export class PlatformService {
       ),
       discountReason: sub.discountReason ?? undefined,
       discountApprovedBy: sub.discountApprovedBy ?? undefined,
-      /** true = precio fijado por el admin; false = sigue la tarifa de lista. */
-      priceLocked: sub.agreedPriceLockedAt != null,
+      discountKind: sub.discountKind ?? undefined,
+      discountStartsAt: sub.discountStartsAt?.toISOString(),
+      discountEndsAt: sub.discountEndsAt?.toISOString(),
+      /**
+       * true = el precio fijado por el admin aplica al próximo cobro; false =
+       * sigue la tarifa (nunca se fijó, o su vigencia ya terminó).
+       */
+      priceLocked: isPriceLockedAt(
+        sub,
+        sub.nextPaymentDueAt ?? sub.currentPeriodEnd,
+      ),
       provider: sub.provider,
       createdAt: sub.createdAt.toISOString(),
       updatedAt: sub.updatedAt.toISOString(),

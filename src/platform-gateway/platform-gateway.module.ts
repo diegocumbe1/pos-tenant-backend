@@ -9,6 +9,8 @@ import { FeeRatesService } from './services/fee-rates.service';
 import { GatewaySettingsService } from './services/gateway-settings.service';
 import { GroupChargesService } from './services/group-charges.service';
 import { WompiClient } from './services/wompi.client';
+import { PromoCodesController } from './promo-codes/promo-codes.controller';
+import { PromoCodesService } from './promo-codes/promo-codes.service';
 
 @Module({
   // PlatformModule trae PlatformService: la conciliación reutiliza su
@@ -20,6 +22,7 @@ import { WompiClient } from './services/wompi.client';
     GroupChargesController,
     PublicChargesController,
     WompiWebhookController,
+    PromoCodesController,
   ],
   providers: [
     GatewaySettingsService,
@@ -27,6 +30,7 @@ import { WompiClient } from './services/wompi.client';
     ChargesService,
     GroupChargesService,
     FeeRatesService,
+    PromoCodesService,
   ],
   exports: [
     GatewaySettingsService,

@@ -73,6 +73,7 @@ export class PlatformSubscriptionExpenseService {
           priceCOP: true,
           priceUSD: true,
           agreedPriceLockedAt: true,
+          discountEndsAt: true,
           nextPaymentDueAt: true,
           tenant: { select: { vertical: { select: { code: true } } } },
         },

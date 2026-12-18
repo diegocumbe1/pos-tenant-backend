@@ -10,6 +10,43 @@ export interface SubscriptionPriceFields {
   priceCOP: number | null;
   priceUSD: number | null;
   agreedPriceLockedAt: Date | null;
+  /** Último instante en que aplica el precio pactado. null = permanente. */
+  discountEndsAt: Date | null;
+}
+
+/** Lo mínimo para saber si el precio fijado por el admin aplica en una fecha. */
+export interface PriceLockFields {
+  agreedPriceLockedAt: Date | null;
+  discountEndsAt: Date | null;
+}
+
+/**
+ * ¿Manda el precio fijado por el admin en `at`? Sí si lo fijó y su vigencia no
+ * terminó. `at` es la fecha del cobro (vencimiento o inicio del periodo), no
+ * hoy: un descuento "hasta el 16 de enero" cubre el cobro que vence ese día.
+ * Después, la cuenta vuelve sola a la tarifa de lista.
+ */
+export function isPriceLockedAt(
+  sub: PriceLockFields | null | undefined,
+  at: Date,
+): boolean {
+  if (!sub?.agreedPriceLockedAt) return false;
+  return !sub.discountEndsAt || at <= sub.discountEndsAt;
+}
+
+/** Precio mensual fijado que aplica en `at`, o null si va la tarifa. */
+export function lockedMonthlyCOPAt(
+  sub:
+    | (PriceLockFields & {
+        agreedPriceCOP: number | null;
+        priceCOP: number | null;
+      })
+    | null
+    | undefined,
+  at: Date,
+): number | null {
+  if (!sub || !isPriceLockedAt(sub, at)) return null;
+  return sub.agreedPriceCOP ?? sub.priceCOP ?? null;
 }
 
 export interface SubscriptionPriceAt {
@@ -49,7 +86,7 @@ export async function subscriptionPriceAt(
   const list = input.verticalCode
     ? await listPriceAt(db, input.verticalCode, input.planCode, at)
     : null;
-  const locked = !!sub?.agreedPriceLockedAt;
+  const locked = isPriceLockedAt(sub, at);
 
   const storedCOP = sub?.agreedPriceCOP ?? sub?.priceCOP ?? null;
   const storedUSD = sub?.agreedPriceUSD ?? sub?.priceUSD ?? null;

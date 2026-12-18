@@ -58,7 +58,8 @@ export interface SendResult {
  * Las plantillas guardadas antes de existir el combo no traen
  * `{{detalle_plan}}`, y el cliente de un combo recibiría solo el total. Si el
  * negocio está en combo y la plantilla no la pide, se pega al final de la
- * línea que muestra `{{valor}}` (o al final del cuerpo). Sin combo no toca nada.
+ * línea que muestra `{{valor}}` (o al final del cuerpo). Lo mismo con una
+ * cuenta de cobro pendiente. Sin combo ni cobro no toca nada.
  */
 export function withComboDetail(body: string, hasCombo: boolean): string {
   if (!hasCombo || body.includes('{{detalle_plan}}')) return body;
@@ -214,7 +215,9 @@ export class MessageSenderService {
         }
       } else {
         const source = withReceiptDetail(
-          withComboDetail(template.body, !!ctx.combo),
+          // El desglose también hace falta con una cuenta de cobro pendiente:
+          // ahí va su descuento (p. ej. ALEX60) y el enlace /cobro/<token>.
+          withComboDetail(template.body, !!ctx.combo || !!ctx.pendingCharge),
           effectiveKey,
         );
         const rendered = this.renderer.render(source, baseValues);

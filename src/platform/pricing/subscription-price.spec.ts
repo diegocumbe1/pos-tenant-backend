@@ -37,6 +37,7 @@ const assignedOct12: SubscriptionPriceFields = {
   priceCOP: 82500,
   priceUSD: 25,
   agreedPriceLockedAt: null,
+  discountEndsAt: null,
 };
 
 const priceAt = (subscription: SubscriptionPriceFields | null, at: string, verticalCode: string | null = 'barber') =>
@@ -57,6 +58,23 @@ describe('subscriptionPriceAt', () => {
     expect(nov.priceCOP).toBe(70000);
     expect(nov.listCOP).toBe(79500);
     expect(nov.locked).toBe(true);
+  });
+
+  it('con vigencia, el precio fijado aplica hasta ese día y después vuelve la tarifa', async () => {
+    const promo = {
+      ...assignedOct12,
+      agreedPriceCOP: 70000,
+      priceCOP: 70000,
+      agreedPriceLockedAt: new Date('2026-10-01'),
+      // Vigente hasta el 12-nov (fin del día en Colombia).
+      discountEndsAt: new Date('2026-11-13T04:59:59.999Z'),
+    };
+    const nov = await priceAt(promo, '2026-11-12T15:00:00Z');
+    expect(nov.priceCOP).toBe(70000);
+    expect(nov.locked).toBe(true);
+    const dec = await priceAt(promo, '2026-12-12T15:00:00Z');
+    expect(dec.priceCOP).toBe(dec.listCOP);
+    expect(dec.locked).toBe(false);
   });
 
   it('sin tarifa cargada para el vertical, cae a lo guardado', async () => {

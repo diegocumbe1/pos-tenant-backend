@@ -149,6 +149,52 @@ export class CreateChargeDto {
   @IsOptional()
   @IsEmail()
   customerEmail?: string;
+
+  @ApiPropertyOptional({
+    enum: ['wompi', 'manual'],
+    default: 'wompi',
+    description:
+      'wompi = cuenta de cobro con link de tarjeta/PSE; manual = cuenta de cobro solo con Bre-B / transferencia (sin comisión)',
+  })
+  @IsOptional()
+  @IsIn(['wompi', 'manual'])
+  provider?: 'wompi' | 'manual';
+
+  @ApiPropertyOptional({
+    example: 'ALEX60',
+    description:
+      'Código de descuento. Si viene, el servidor calcula monto, lista y motivo desde la tabla e ignora `amount`.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  promoCode?: string;
+}
+
+/** Pago a mano (Bre-B, transferencia, efectivo) de un cobro ya emitido. */
+export class ChargeManualPaymentDto {
+  @ApiPropertyOptional({ description: 'Día en que llegó la plata' })
+  @IsOptional()
+  @IsISO8601()
+  paidAt?: string;
+
+  @ApiPropertyOptional({ example: 'transfer' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  method?: string;
+
+  @ApiPropertyOptional({ description: 'Número del comprobante del banco' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  reference?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
 }
 
 export class UpdateGatewaySettingsDto {

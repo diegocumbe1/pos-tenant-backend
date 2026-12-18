@@ -48,6 +48,47 @@ export interface SubscriptionContext {
   combo: ComboContext | null;
   /** Comprobante del último pago real, si ya tiene enlace. */
   receipt: ReceiptContext | null;
+  /**
+   * Cuenta de cobro pendiente (negocio solo, no combo). Si existe, el mensaje
+   * cobra ESE valor, con su descuento y el enlace a `/cobro/<token>`, en vez de
+   * la tarifa: es lo que el admin ya le pactó (p. ej. un código ALEX60).
+   */
+  pendingCharge: PendingChargeContext | null;
+}
+
+export interface PendingChargeContext {
+  token: string | null;
+  amount: number;
+  listAmount: number;
+  discountAmount: number;
+  discountReason: string | null;
+  periodStart: Date;
+  periodEnd: Date;
+}
+
+/**
+ * Descuento y enlace de la cuenta de cobro pendiente. Va en `detalle_plan`, que
+ * las plantillas pegan al final de la línea del valor. Vacío sin cobro.
+ * Sin tachado (~) por el correo, igual que el desglose del combo.
+ */
+export function renderPendingChargeDetail(
+  charge: PendingChargeContext | null,
+  baseUrl: string,
+): string {
+  if (!charge) return '';
+  const lines: string[] = [];
+  if (charge.discountAmount > 0) {
+    lines.push(
+      `🎁 ${charge.discountReason?.trim() || 'Descuento'}: −${formatCOP(charge.discountAmount)} (valor normal ${formatCOP(charge.listAmount)})`,
+    );
+  }
+  lines.push(
+    `📅 Periodo: ${formatDateCO(charge.periodStart)} – ${formatDateCO(charge.periodEnd)}`,
+  );
+  if (charge.token) {
+    lines.push(`🧾 Cuenta de cobro: ${baseUrl}/cobro/${charge.token}`);
+  }
+  return `\n${lines.join('\n')}`;
 }
 
 export interface ComboContext {
@@ -262,6 +303,31 @@ export class SubscriptionContextService {
       }
     }
 
+    // Cuenta de cobro pendiente: la más reciente que aún se pueda pagar. Solo
+    // para un negocio suelto; el combo ya tiene su propio valor y desglose.
+    const charge = combo
+      ? null
+      : await this.prisma.subscriptionCharge.findFirst({
+          where: {
+            tenantId,
+            groupChargeId: null,
+            status: { in: ['pending', 'failed'] },
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+    const pendingCharge: PendingChargeContext | null = charge
+      ? {
+          token: charge.publicToken,
+          amount: charge.amount,
+          listAmount: charge.listAmount ?? charge.amount,
+          discountAmount: charge.discountAmount,
+          discountReason: charge.discountReason,
+          periodStart: charge.periodStart,
+          periodEnd: charge.periodEnd,
+        }
+      : null;
+
     return {
       tenantId,
       tenantName: tenant.name,
@@ -285,6 +351,7 @@ export class SubscriptionContextService {
       periodEnd: lastPayment?.periodEnd ?? sub?.currentPeriodEnd ?? null,
       missing,
       combo,
+      pendingCharge,
       receipt:
         lastPayment?.receiptToken
           ? {
@@ -312,6 +379,11 @@ export class SubscriptionContextService {
         ? `${formatDateCO(ctx.periodStart)} – ${formatDateCO(ctx.periodEnd)}`
         : '';
 
+    const baseUrl = (process.env.PUBLIC_APP_URL || 'https://uselynko.com').replace(
+      /\/+$/,
+      '',
+    );
+
     return {
       // Con combo, el mensaje habla del combo: un valor, un plan, un desglose.
       negocio: ctx.combo
@@ -319,13 +391,19 @@ export class SubscriptionContextService {
         : ctx.tenantName,
       slug: ctx.slug,
       plan: ctx.combo?.planLabel ?? ctx.planLabel,
-      detalle_plan: renderComboDetail(ctx.combo),
+      detalle_plan: ctx.combo
+        ? renderComboDetail(ctx.combo)
+        : renderPendingChargeDetail(ctx.pendingCharge, baseUrl),
       ciclo: ctx.cycleLabel,
+      // Con cuenta de cobro pendiente, el valor es el de esa cuenta (con su
+      // descuento), no la tarifa: que el mensaje y el enlace digan lo mismo.
       valor: ctx.combo
         ? formatCOP(ctx.combo.amount)
-        : ctx.amountCOP > 0
-          ? formatCOP(ctx.amountCOP)
-          : '',
+        : ctx.pendingCharge
+          ? formatCOP(ctx.pendingCharge.amount)
+          : ctx.amountCOP > 0
+            ? formatCOP(ctx.amountCOP)
+            : '',
       fecha_vencimiento: ctx.dueAt ? formatDateCO(ctx.dueAt) : '',
       fecha_vencimiento_larga: ctx.dueAt ? formatDateLongCO(ctx.dueAt) : '',
       dias_para_vencer:
@@ -343,10 +421,7 @@ export class SubscriptionContextService {
       ultimo_pago: ctx.lastPaymentAt ? formatDateCO(ctx.lastPaymentAt) : '',
       periodo: period,
       valor_pagado: ctx.lastPaymentLabel,
-      detalle_comprobante: renderReceiptDetail(
-        ctx.receipt,
-        (process.env.PUBLIC_APP_URL || 'https://uselynko.com').replace(/\/+$/, ''),
-      ),
+      detalle_comprobante: renderReceiptDetail(ctx.receipt, baseUrl),
       url_app: `https://${ctx.slug}.${process.env.PLATFORM_APP_DOMAIN ?? 'uselynko.com'}`,
     };
   }

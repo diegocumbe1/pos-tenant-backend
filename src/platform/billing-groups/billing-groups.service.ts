@@ -8,6 +8,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlanPricingService } from '../pricing/plan-pricing.service';
+import { lockedMonthlyCOPAt } from '../pricing/subscription-price';
 import {
   quoteGroup,
   type GroupQuote,
@@ -28,6 +29,7 @@ const TENANT_SELECT = {
       nextPaymentDueAt: true,
       currentPeriodEnd: true,
       agreedPriceLockedAt: true,
+      discountEndsAt: true,
       agreedPriceCOP: true,
       priceCOP: true,
     },
@@ -99,9 +101,10 @@ export class BillingGroupsService {
         plan: t.plan,
         vertical: t.vertical?.code ?? null,
         dueAt: this.dueAt(t),
-        lockedPrice: t.subscription?.agreedPriceLockedAt
-          ? (t.subscription.agreedPriceCOP ?? t.subscription.priceCOP)
-          : null,
+        lockedPrice: lockedMonthlyCOPAt(
+          t.subscription,
+          this.dueAt(t) ?? new Date(),
+        ),
       })),
       charges: group.charges,
     };
@@ -269,9 +272,11 @@ export class BillingGroupsService {
           planCode: t.plan,
           priceUSD,
           termBps,
-          lockedMonthlyCOP: t.subscription?.agreedPriceLockedAt
-            ? (t.subscription.agreedPriceCOP ?? t.subscription.priceCOP ?? null)
-            : null,
+          // El precio pactado solo si su vigencia cubre el cobro de esta cuenta.
+          lockedMonthlyCOP: lockedMonthlyCOPAt(
+            t.subscription,
+            this.dueAt(t) ?? at,
+          ),
           dueAt: this.dueAt(t),
         };
       }),

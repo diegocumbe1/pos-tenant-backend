@@ -10,7 +10,8 @@ import { addBusinessDaysFromDate } from '../../common/business-days';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlatformService } from '../../platform/platform.service';
 import { PlanPricingService } from '../../platform/pricing/plan-pricing.service';
-import { calendarDayCO } from '../../common/date.util';
+import { lockedMonthlyCOPAt } from '../../platform/pricing/subscription-price';
+import { calendarDayCO, dayEndCO, dayStartCO } from '../../common/date.util';
 import { buildReference, copToCents } from '../checkout-url';
 import {
   WompiEvent,
@@ -24,6 +25,10 @@ import { FeeRatesService } from './fee-rates.service';
 import { GatewaySettingsService } from './gateway-settings.service';
 import { GroupChargesService } from './group-charges.service';
 import { WompiClient } from './wompi.client';
+import {
+  PromoCodesService,
+  PromoEvaluation,
+} from '../promo-codes/promo-codes.service';
 
 /**
  * Traduce el medio que reporta Wompi al vocabulario de tarifas. Todo lo que
@@ -91,6 +96,7 @@ export class ChargesService {
     private readonly pricing: PlanPricingService,
     private readonly rates: FeeRatesService,
     private readonly groupCharges: GroupChargesService,
+    private readonly promos: PromoCodesService,
   ) {}
 
   // ─── Cobros ─────────────────────────────────────────────────────────────────
@@ -122,6 +128,12 @@ export class ChargesService {
     if (!tenant.vertical?.code) {
       throw new BadRequestException('El tenant no tiene vertical asignada');
     }
+    const now = new Date();
+    const due =
+      tenant.subscription?.nextPaymentDueAt ??
+      tenant.subscription?.currentPeriodEnd ??
+      null;
+    const chargeDate = due && due > now ? due : now;
 
     return this.pricing.quoteCharge({
       verticalCode: tenant.vertical.code,
@@ -130,10 +142,9 @@ export class ChargesService {
       // Solo un precio FIJADO por el admin manda sobre la lista (y así un
       // cliente con tarifa negociada no recibe la rebaja dos veces). Sin eso,
       // el cobro va con la tarifa de hoy: lo guardado puede ser la lista de
-      // cuando se asignó el plan, con una tasa que ya cambió.
-      agreedMonthlyCOP: tenant.subscription?.agreedPriceLockedAt
-        ? (tenant.subscription.agreedPriceCOP ?? tenant.subscription.priceCOP)
-        : null,
+      // cuando se asignó el plan, con una tasa que ya cambió. Y solo si su
+      // vigencia cubre el cobro que viene (el vencimiento, o hoy si ya pasó).
+      agreedMonthlyCOP: lockedMonthlyCOPAt(tenant.subscription, chargeDate),
     });
   }
 
@@ -151,13 +162,35 @@ export class ChargesService {
       );
     }
 
-    const amount = dto.amount;
+    let amount = dto.amount;
+    let listAmount = dto.listAmount ?? amount;
+    let discountReason = dto.discountReason;
+    const termMonths = dto.termMonths ?? 1;
+
+    // Con código, el monto lo calcula el servidor desde la tabla: lo que mande
+    // el formulario no cuenta. Así un código siempre descuenta lo mismo.
+    let promo: PromoEvaluation | null = null;
+    if (dto.promoCode?.trim()) {
+      const preview = await this.previewPromo(
+        tenantId,
+        dto.promoCode,
+        termMonths,
+      );
+      promo = preview.evaluation;
+      amount = preview.amount;
+      listAmount = preview.listAmount;
+      discountReason = preview.discountReason;
+    }
+
     if (!Number.isInteger(amount) || amount <= 0) {
       throw new BadRequestException('El monto debe ser un entero mayor que 0');
     }
 
-    const periodStart = new Date(dto.periodStart);
-    const periodEnd = new Date(dto.periodEnd);
+    // Un día suelto ('2027-01-16') es día COLOMBIANO. `new Date()` lo leería
+    // como medianoche UTC (15-ene 19:00 en Colombia) y el periodo, el
+    // recordatorio y el pago saldrían corridos un día.
+    const periodStart = dayStartCO(dto.periodStart);
+    const periodEnd = dayEndCO(dto.periodEnd);
     if (periodEnd <= periodStart) {
       throw new BadRequestException('El periodo termina antes de empezar');
     }
@@ -169,35 +202,106 @@ export class ChargesService {
       nonce: randomBytes(4).toString('hex'),
     });
 
+    // Cobro manual (Bre-B, transferencia): la cuenta de cobro existe igual,
+    // pero sin link de tarjeta. Bre-B no cuesta comisión, así que no tiene por
+    // qué pasar por Wompi. Se paga con `registerManual`.
+    const provider = dto.provider ?? 'wompi';
+
     // Se arma el link ANTES de guardar: si la pasarela está mal configurada, el
     // cobro no debería quedar creado en un estado que nadie puede pagar.
-    const checkout = await this.wompi.buildCheckout({
-      reference,
-      amountCOP: amount,
-      expiresAt,
-      customer: dto.customerEmail ? { email: dto.customerEmail } : undefined,
-    });
+    const checkout =
+      provider === 'wompi'
+        ? await this.wompi.buildCheckout({
+            reference,
+            amountCOP: amount,
+            expiresAt,
+            customer: dto.customerEmail
+              ? { email: dto.customerEmail }
+              : undefined,
+          })
+        : null;
 
-    const listAmount = dto.listAmount ?? amount;
-    return this.prisma.subscriptionCharge.create({
-      data: {
-        tenantId,
-        subscriptionId: tenant.subscription?.id ?? null,
-        plan: tenant.plan,
-        termMonths: dto.termMonths ?? 1,
-        periodStart,
-        periodEnd,
-        listAmount,
-        discountAmount: Math.max(0, listAmount - amount),
-        discountReason: dto.discountReason,
-        amount,
-        reference,
-        checkoutUrl: checkout.url,
-        publicToken: newPublicToken(),
-        expiresAt,
-        createdByUserId: actorUserId,
-      },
+    if (listAmount < amount) {
+      throw new BadRequestException(
+        'El precio de lista no puede ser menor que el monto a cobrar',
+      );
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const charge = await tx.subscriptionCharge.create({
+        data: {
+          tenantId,
+          subscriptionId: tenant.subscription?.id ?? null,
+          plan: tenant.plan,
+          termMonths,
+          periodStart,
+          periodEnd,
+          listAmount,
+          discountAmount: Math.max(0, listAmount - amount),
+          discountReason,
+          amount,
+          provider,
+          reference,
+          // La columna no admite NULL: vacío = sin link (igual que las líneas de
+          // un combo). La vista pública lo entrega como null.
+          checkoutUrl: checkout?.url ?? '',
+          publicToken: newPublicToken(),
+          expiresAt,
+          createdByUserId: actorUserId,
+        },
+      });
+      // Misma transacción: si el código ya no se puede reservar (otro admin lo
+      // usó para esta cuenta un segundo antes), no queda un cobro con descuento
+      // sin su canje.
+      if (promo) {
+        await this.promos.reserve(tx, promo, tenantId, charge.id, actorUserId);
+      }
+      return charge;
     });
+  }
+
+  /**
+   * ¿Aplica el código a esta cuenta? Devuelve el cobro como quedaría: lista,
+   * lo que da la tabla (anticipo y precio pactado incluidos), el descuento del
+   * código y el total. Lanza con el motivo si no aplica.
+   */
+  async previewPromo(tenantId: string, rawCode: string, termMonths: number) {
+    const [quote, tenant] = await Promise.all([
+      this.quote(tenantId, termMonths),
+      this.prisma.tenant.findUnique({
+        where: { id: tenantId },
+        select: { subscription: { select: { discountReason: true } } },
+      }),
+    ]);
+    const evaluation = await this.promos.evaluate(
+      tenantId,
+      rawCode,
+      termMonths,
+      {
+        listAmount: quote.listAmount,
+        amount: quote.amount,
+      },
+    );
+    const reasons = [
+      quote.commercialDiscount > 0
+        ? (tenant?.subscription?.discountReason ?? 'Precio pactado')
+        : null,
+      quote.termDiscount > 0
+        ? `Anticipo ${termMonths} meses (${(quote.discountBps / 100).toFixed(0)}%)`
+        : null,
+      evaluation.reason,
+    ].filter(Boolean);
+    return {
+      evaluation,
+      code: evaluation.code,
+      percentBps: evaluation.percentBps,
+      description: evaluation.promo.description,
+      termMonths,
+      listAmount: quote.listAmount,
+      baseAmount: quote.amount,
+      promoDiscount: evaluation.discount,
+      amount: evaluation.amount,
+      discountReason: reasons.join(' · '),
+    };
   }
 
   /**
@@ -235,7 +339,9 @@ export class ChargesService {
 
     const now = new Date();
     const lapsed =
-      charge.status === 'pending' && !!charge.expiresAt && charge.expiresAt < now;
+      charge.status === 'pending' &&
+      !!charge.expiresAt &&
+      charge.expiresAt < now;
     const status = lapsed ? 'expired' : charge.status;
     const payable = status === 'pending' || status === 'failed';
 
@@ -243,7 +349,10 @@ export class ChargesService {
     // un cobro pagado o cancelado no tiene sentido mostrar a dónde transferir.
     const methods = payable
       ? await this.prisma.platformPaymentMethod.findMany({
-          where: { isActive: true, kind: { in: ['breb', 'nequi', 'bank_transfer'] } },
+          where: {
+            isActive: true,
+            kind: { in: ['breb', 'nequi', 'bank_transfer'] },
+          },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
         })
       : [];
@@ -265,7 +374,7 @@ export class ChargesService {
       expiresAt: charge.expiresAt,
       paidAt: charge.paidAt,
       // Tarjeta de crédito/débito, PSE y demás: todo va por el checkout.
-      checkoutUrl: payable ? charge.checkoutUrl : null,
+      checkoutUrl: payable && charge.checkoutUrl ? charge.checkoutUrl : null,
       paymentMethods: methods.map((m) => ({
         kind: m.kind,
         label: m.label,
@@ -284,10 +393,102 @@ export class ChargesService {
     if (charge.status === 'paid') {
       throw new BadRequestException('Un cobro pagado no se cancela');
     }
-    return this.prisma.subscriptionCharge.update({
+    const canceled = await this.prisma.subscriptionCharge.update({
       where: { id: chargeId },
       data: { status: 'canceled', statusDetail: 'Cancelado a mano' },
     });
+    // El código que llevaba vuelve a quedar disponible para esta cuenta.
+    await this.promos.release(chargeId);
+    return canceled;
+  }
+
+  /**
+   * Pago que llegó por fuera de la pasarela (Bre-B, transferencia, efectivo)
+   * contra un cobro ya emitido. Crea el pago con el MISMO monto, lista,
+   * descuento, motivo y periodo del cobro: lo que se le mostró al cliente en la
+   * cuenta de cobro es lo que queda en libros y en el comprobante.
+   *
+   * Sirve también para un cobro de Wompi que el cliente terminó pagando por
+   * transferencia. Sin comisión: no pasó por la pasarela.
+   */
+  async registerManual(
+    chargeId: string,
+    input: {
+      paidAt?: string;
+      method?: string;
+      reference?: string;
+      note?: string;
+    },
+    actorUserId: string,
+  ) {
+    const charge = await this.loadCharge(chargeId);
+    if (charge.groupChargeId) {
+      throw new BadRequestException(
+        'Este cobro es parte de un combo: registra el pago desde el combo.',
+      );
+    }
+    if (charge.status === 'paid')
+      throw new BadRequestException('Este cobro ya está pagado');
+    if (charge.status === 'canceled')
+      throw new BadRequestException('Este cobro está cancelado');
+
+    // Claim atómico: dos clics (o el webhook justo a la vez) no pagan dos veces.
+    const claimed = await this.prisma.subscriptionCharge.updateMany({
+      where: { id: chargeId, status: { notIn: ['paid', 'canceled'] } },
+      data: { status: 'paid' },
+    });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Otro usuario ya registró este pago');
+    }
+
+    const method = input.method?.trim() || 'bank_transfer';
+    try {
+      const payment = await this.platform.createPayment(
+        charge.tenantId,
+        {
+          amount: charge.amount,
+          officialPrice: charge.listAmount ?? charge.amount,
+          discountApplied: charge.discountAmount,
+          discountReason: charge.discountReason ?? undefined,
+          currency: 'COP',
+          periodStart: calendarDayCO(charge.periodStart),
+          periodEnd: calendarDayCO(charge.periodEnd),
+          // Un día suelto ('2026-12-18') lo ancla createPayment al día de
+          // Colombia; `new Date()` aquí lo correría al día anterior.
+          paidAt: input.paidAt ?? new Date().toISOString(),
+          method,
+          reference: input.reference?.trim() || charge.reference,
+          note:
+            input.note?.trim() ||
+            `Cuenta de cobro ${charge.reference} · pago manual`,
+          extendPeriod: true,
+        },
+        actorUserId,
+      );
+      await this.prisma.subscriptionCharge.update({
+        where: { id: chargeId },
+        data: {
+          statusDetail: null,
+          paidAt: new Date(payment.paidAt),
+          paymentMethodType: method,
+          paymentId: payment.id,
+        },
+      });
+      await this.promos.markRedeemed(
+        chargeId,
+        payment.id,
+        new Date(payment.paidAt),
+      );
+    } catch (err) {
+      // Si el pago no se pudo crear, el cobro vuelve a quedar pendiente: no
+      // puede quedar "pagado" sin un pago detrás.
+      await this.prisma.subscriptionCharge.update({
+        where: { id: chargeId },
+        data: { status: charge.status },
+      });
+      throw err;
+    }
+    return this.loadCharge(chargeId);
   }
 
   /**
@@ -299,6 +500,14 @@ export class ChargesService {
     chargeId: string,
   ): Promise<SettleResult & { charge: SubscriptionCharge }> {
     const charge = await this.loadCharge(chargeId);
+    if (charge.provider === 'manual' && !charge.providerTxId) {
+      return {
+        outcome: 'pending',
+        detail:
+          'Es un cobro por Bre-B o transferencia: cuando llegue la plata, usa "Registrar pago".',
+        charge,
+      };
+    }
 
     const tx = charge.providerTxId
       ? await this.wompi.getTransaction(charge.providerTxId)
@@ -416,7 +625,9 @@ export class ChargesService {
       });
       if (!charge) {
         // ¿Es el link de un combo? Esos viven en billing_group_charges.
-        const confirmedGroupTx = tx.id ? await this.wompi.getTransaction(tx.id) : null;
+        const confirmedGroupTx = tx.id
+          ? await this.wompi.getTransaction(tx.id)
+          : null;
         const groupResult = await this.groupCharges.settleByReference(
           tx.reference,
           confirmedGroupTx ?? tx,
@@ -561,6 +772,7 @@ export class ChargesService {
         paymentId: payment.id,
       },
     });
+    await this.promos.markRedeemed(charge.id, payment.id, paidAt);
 
     // Solo la COMISIÓN se registra como gasto. Las retenciones bajan el
     // depósito pero son anticipo de impuestos: se cruzan en la declaración, así

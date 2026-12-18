@@ -1,4 +1,7 @@
-import { renderComboDetail } from './services/subscription-context.service';
+import {
+  renderComboDetail,
+  renderPendingChargeDetail,
+} from './services/subscription-context.service';
 import { withComboDetail } from './services/message-sender.service';
 import { TemplateRendererService } from './services/template-renderer.service';
 
@@ -112,5 +115,43 @@ describe('comprobante en "Pago recibido"', () => {
 
   it('pago sin comprobante: no deja renglones sueltos', () => {
     expect(renderReceiptDetail(null, 'https://uselynko.com')).toBe('');
+  });
+});
+
+describe('renderPendingChargeDetail', () => {
+  const base = {
+    token: 'tok_abcdefghijklmnopqrstu',
+    amount: 27800,
+    listAmount: 69500,
+    discountAmount: 41700,
+    discountReason: 'ALEX60 – 60% primer mes',
+    periodStart: new Date('2027-01-16T17:00:00Z'),
+    periodEnd: new Date('2027-02-16T17:00:00Z'),
+  };
+
+  it('vacío sin cuenta de cobro', () => {
+    expect(renderPendingChargeDetail(null, 'https://uselynko.com')).toBe('');
+  });
+
+  it('muestra el descuento con su motivo, el periodo y el enlace', () => {
+    const text = renderPendingChargeDetail(base, 'https://uselynko.com');
+    expect(text.startsWith('\n')).toBe(true);
+    expect(text).toContain('ALEX60 – 60% primer mes: −$');
+    expect(text).toContain('41.700');
+    expect(text).toContain('69.500');
+    expect(text).toContain('16/01/2027');
+    expect(text).toContain(
+      'https://uselynko.com/cobro/tok_abcdefghijklmnopqrstu',
+    );
+    expect(text).not.toContain('~');
+  });
+
+  it('sin descuento no inventa la línea del descuento', () => {
+    const text = renderPendingChargeDetail(
+      { ...base, amount: 69500, discountAmount: 0, discountReason: null },
+      'https://uselynko.com',
+    );
+    expect(text).not.toContain('🎁');
+    expect(text).toContain('/cobro/');
   });
 });

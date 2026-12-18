@@ -19,6 +19,7 @@ import { AuthenticatedUser } from '../auth/types/tenant-context.interface';
 import { PlatformActor } from '../platform/decorators/platform-actor.decorator';
 import { PlatformAdminGuard } from '../platform/guards/platform-admin.guard';
 import {
+  ChargeManualPaymentDto,
   CreateChargeDto,
   SimulateFeeDto,
   UpdateGatewaySettingsDto,
@@ -167,5 +168,18 @@ export class PlatformGatewayController {
   @Post('charges/:id/cancel')
   cancelCharge(@Param('id') chargeId: string) {
     return this.charges.cancel(chargeId);
+  }
+
+  @Post('charges/:id/manual-payment')
+  @ApiOperation({
+    summary:
+      'Registra el pago de un cobro que llegó por Bre-B o transferencia (con el monto y el descuento del cobro)',
+  })
+  manualPayment(
+    @Param('id') chargeId: string,
+    @Body() dto: ChargeManualPaymentDto,
+    @PlatformActor() actor: AuthenticatedUser,
+  ) {
+    return this.charges.registerManual(chargeId, dto, actor.id);
   }
 }

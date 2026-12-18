@@ -47,11 +47,13 @@ export const TEMPLATE_VARIABLES: TemplateVariable[] = [
     group: 'suscripcion',
   },
   {
-    // Vacía para un negocio sin combo (no bloquea el envío). Con combo trae el
-    // desglose por negocio, el descuento y el ahorro. Empieza con salto de
-    // línea para poder ir pegada al final de la línea del valor.
+    // Vacía si no hay combo ni cuenta de cobro pendiente (no bloquea el envío).
+    // Con combo trae el desglose por negocio, el descuento y el ahorro. Con una
+    // cuenta de cobro pendiente, su descuento (p. ej. un código), el periodo y
+    // el enlace /cobro/<token>. Empieza con salto de línea para poder ir pegada
+    // al final de la línea del valor.
     key: 'detalle_plan',
-    label: 'Desglose del combo (vacío si no hay combo)',
+    label: 'Desglose del combo o de la cuenta de cobro (vacío si no hay)',
     example:
       '\n*Combo Pro · 2 negocios*\n🍽️ Restaurante · Ruta 43: $ 121.500\n📅 Agenda y reservas · Spa: $ 64.500 (−30% combo, antes $ 92.000)\n💰 Ahorras $ 27.500 frente a pagarlos por separado',
     group: 'suscripcion',

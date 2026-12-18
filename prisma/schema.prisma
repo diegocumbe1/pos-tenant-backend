@@ -40,16 +40,16 @@ model Tenant {
 
   /// Demo de la landing: negocio sandbox de un visitante. NULL en todo negocio real.
   /// Vence a las 48 h y una tarea lo borra (ver src/demo).
-  demoExpiresAt        DateTime?
+  demoExpiresAt  DateTime?
   /// Plantilla con que se sembró: restaurant | agenda-services | agenda-resources | agenda-fitness | retail
-  demoTemplate         String?
+  demoTemplate   String?
   /// Hash (sha256 + sal) de la IP que lo creó: tope por IP sin guardar la IP.
-  demoIpHash           String?
+  demoIpHash     String?
   /// Correo que el visitante dejó (opcional) y cuándo: lead para el super-admin.
-  demoLeadEmail        String?
-  demoLeadAt           DateTime?
+  demoLeadEmail  String?
+  demoLeadAt     DateTime?
   /// Última petición del visitante: separa "entró" de "la usó".
-  demoLastSeenAt       DateTime?
+  demoLastSeenAt DateTime?
 
   users                    User[]
   /// Personas cuyo negocio principal es otro y que también entran a este.
@@ -790,16 +790,16 @@ model BarberCharge {
 
   /// Sesiones o ingresos que incluye (paquete, plan limitado). null = ilimitado.
   /// Las usadas se cuentan sobre `coveredAppointments`, no se guardan.
-  sessionsTotal    Int?
+  sessionsTotal      Int?
   /// Cupo por mes de plan, copiado del servicio al cobrar. null = sin cupo
   /// mensual. Pasado el cupo, la sesión no la cubre el plan: se cobra aparte.
-  sessionsPerMonth Int?
+  sessionsPerMonth   Int?
   /// Copiado del plan al cobrar: true = el cupo es la bolsa de todo el plan
   /// (sessionsPerMonth × meses de plan), no un tope por mes.
   sessionsAccumulate Boolean @default(false)
   /// Días que se congeló (viaje, lesión). Ya están sumados a `endsOn`; este
   /// número queda para que se vea por qué la vigencia es más larga.
-  frozenDays       Int  @default(0)
+  frozenDays         Int     @default(0)
 
   userId   String?
   userName String?
@@ -2606,6 +2606,13 @@ model Subscription {
   agreedPriceUSD      Int?
   discountReason      String? // 'cliente fundador', 'bono 2 meses', …
   discountApprovedBy  String?
+  // Tipo de trato (welcome_bonus | promo | loyalty | partner | manual), para
+  // reportar por tipo y no por texto libre.
+  discountKind        String?
+  discountStartsAt    DateTime?
+  // Último día (fin del día en Colombia) en que el precio pactado aplica. Un
+  // cobro con fecha posterior va con la tarifa de lista. null = permanente.
+  discountEndsAt      DateTime?
   // != null = el admin fijó el precio (precio especial o descuento) y manda.
   // null = sigue la tarifa de lista vigente en la fecha de cada cobro. El
   // anticipo (3/6/12 meses) no necesita esto: queda en el pago de su término.
@@ -3092,6 +3099,69 @@ model PlanBundleDiscount {
 
   @@index([effectiveFrom])
   @@map("plan_bundle_discounts")
+}
+
+/// Código de descuento de campaña (p. ej. ALEX60 del reel de Instagram). El %
+/// se aplica sobre lo que cobra la tabla en una cuenta de cobro y lo calcula el
+/// servidor, nunca el navegador. Cada uso queda en `promo_redemptions`.
+model PromoCode {
+  id               String    @id @default(cuid())
+  /// Siempre en MAYÚSCULAS y sin espacios: el cliente lo escribe como quiera.
+  code             String    @unique
+  description      String?
+  /// Para agrupar resultados: "Reel Alex pausa", "Black Week 2026"…
+  campaign         String?
+  /// 6000 = 60 %.
+  percentBps       Int
+  /// true = solo cuentas que nunca han pagado (sin pagos que sumen a ingresos).
+  newCustomersOnly Boolean   @default(true)
+  /// Términos en que aplica (1, 3, 6, 12). Vacío = cualquiera.
+  termMonths       Int[]     @default([])
+  /// Planes (BASIC, PRO, PREMIUM) y verticales en que aplica. Vacío = todos.
+  plans            String[]  @default([])
+  verticals        String[]  @default([])
+  /// Ventana para EMITIR el cobro con el código. Lo emitido se respeta aunque
+  /// el cliente pague después.
+  validFrom        DateTime?
+  validUntil       DateTime?
+  /// Tope de usos (reservados + pagados). null = sin tope.
+  maxRedemptions   Int?
+  active           Boolean   @default(true)
+  createdBy        String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  redemptions PromoRedemption[]
+
+  @@map("promo_codes")
+}
+
+/// Uso de un código por una cuenta. Nace "reserved" al emitir la cuenta de
+/// cobro y pasa a "redeemed" cuando se paga. Si la cuenta de cobro se cancela,
+/// la reserva se borra y el negocio puede volver a usarlo.
+model PromoRedemption {
+  id             String    @id @default(cuid())
+  promoCodeId    String
+  promoCode      PromoCode @relation(fields: [promoCodeId], references: [id], onDelete: Restrict)
+  /// Sin FK dura (igual que `paymentId` en los cobros): el rastro del canje
+  /// sobrevive aunque se borre el cobro o el pago.
+  tenantId       String
+  chargeId       String?   @unique
+  paymentId      String?
+  /// reserved | redeemed
+  status         String    @default("reserved")
+  /// Foto del cálculo: lista, base (tabla) y descuento del código.
+  listAmount     Int
+  baseAmount     Int
+  discountAmount Int
+  amount         Int
+  createdBy      String?
+  createdAt      DateTime  @default(now())
+  redeemedAt     DateTime?
+
+  @@unique([promoCodeId, tenantId])
+  @@index([tenantId])
+  @@map("promo_redemptions")
 }
 
 /// Tasa USD→COP a partir de una fecha.

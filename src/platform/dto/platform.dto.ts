@@ -290,6 +290,29 @@ export class UpdateSubscriptionDto {
   @IsString()
   discountApprovedBy?: string;
 
+  @ApiPropertyOptional({
+    enum: ['welcome_bonus', 'promo', 'loyalty', 'partner', 'manual'],
+    description: 'Tipo de descuento, para reportar por tipo',
+  })
+  @IsOptional()
+  @IsIn(['welcome_bonus', 'promo', 'loyalty', 'partner', 'manual'])
+  discountKind?: string;
+
+  @ApiPropertyOptional({ example: '2026-12-18', description: 'Día Colombia' })
+  @IsOptional()
+  @IsISO8601()
+  discountStartsAt?: string;
+
+  /**
+   * Último día (Colombia) en que aplica el precio pactado. Un cobro con fecha
+   * posterior va con la tarifa de lista. null = quitar la fecha (permanente).
+   */
+  @ApiPropertyOptional({ example: '2027-01-16', nullable: true })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsISO8601()
+  discountEndsAt?: string | null;
+
   /**
    * true = quitar el precio fijo: la cuenta vuelve a cobrarse con la tarifa de
    * lista vigente en cada fecha de cobro. Ignora los precios que vengan.
