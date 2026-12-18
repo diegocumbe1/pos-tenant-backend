@@ -5813,3 +5813,69 @@ model PlayMundialLink {
   @@index([tenantId])
   @@map("playmundial_links")
 }
+
+/**
+ * Caso de soporte de un negocio (historial de soporte del super-admin).
+ * Por ahora lo alimenta el equipo a mano: lo que reportó el cliente, la causa
+ * que se encontró, lo que se hizo y lo que se le respondió. Sirve para tener el
+ * contexto completo la próxima vez y para ver qué falla más (rootCause).
+ * Sin FK a tenants a propósito, igual que promo_redemptions: es un registro
+ * histórico de plataforma y no debe bloquear nada del negocio.
+ */
+model SupportCase {
+  id             String    @id @default(cuid())
+  tenantId       String
+  title          String
+  /// incident | question | request | training | follow_up
+  type           String    @default("incident")
+  /// whatsapp | call | email | onsite | in_app
+  channel        String    @default("whatsapp")
+  /// OPEN | IN_PROGRESS | RESOLVED
+  status         String    @default("OPEN")
+  /// low | normal | high | urgent
+  priority       String    @default("normal")
+  /// Módulo afectado: inventory, pos, finance, printing, agenda, billing, access, other.
+  area           String?
+  /// Quién del negocio lo reportó (nombre libre).
+  reportedBy     String?
+  /// Cuándo lo reportó el cliente (puede ser antes de registrarlo).
+  reportedAt     DateTime  @default(now())
+  /// Lo que reportó el cliente, en sus palabras.
+  summary        String?
+  /// La causa que se encontró.
+  diagnosis      String?
+  /// Qué se hizo para resolverlo (arreglo, despliegue, capacitación…).
+  resolution     String?
+  /// Lo que se le respondió al cliente.
+  clientResponse String?
+  /// bug | configuration | usage | data | feature_request | other. Para medir qué falla más.
+  rootCause      String?
+  resolvedAt     DateTime?
+  nextFollowUpAt DateTime?
+  createdBy      String?
+  createdByName  String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  notes SupportCaseNote[]
+
+  @@index([tenantId, reportedAt])
+  @@index([status])
+  @@map("support_cases")
+}
+
+/**
+ * Avance de un caso de soporte: lo que se va sabiendo o haciendo, con fecha.
+ */
+model SupportCaseNote {
+  id            String      @id @default(cuid())
+  caseId        String
+  supportCase   SupportCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  body          String
+  createdBy     String?
+  createdByName String?
+  createdAt     DateTime    @default(now())
+
+  @@index([caseId, createdAt])
+  @@map("support_case_notes")
+}

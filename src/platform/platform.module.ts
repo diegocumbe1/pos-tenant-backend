@@ -18,6 +18,8 @@ import {
   PublicPaymentReceiptsController,
 } from './payment-receipts';
 import { PublicPricingController } from './pricing/public-pricing.controller';
+import { SupportCasesController } from './support-cases/support-cases.controller';
+import { SupportCasesService } from './support-cases/support-cases.service';
 
 @Module({
   // forwardRef: AlexaModule depende del asistente, que depende de éste.
@@ -30,6 +32,7 @@ import { PublicPricingController } from './pricing/public-pricing.controller';
     PublicPricingController,
     PublicPlanFeaturesController,
     PublicPaymentReceiptsController,
+    SupportCasesController,
   ],
   providers: [
     PlatformService,
@@ -40,7 +43,13 @@ import { PublicPricingController } from './pricing/public-pricing.controller';
     TenantMembershipsService,
     BillingGroupsService,
     PaymentReceiptsService,
+    SupportCasesService,
   ],
-  exports: [PlatformService, PlanPricingService, PlanFeaturesService, BillingGroupsService],
+  exports: [
+    PlatformService,
+    PlanPricingService,
+    PlanFeaturesService,
+    BillingGroupsService,
+  ],
 })
 export class PlatformModule {}
