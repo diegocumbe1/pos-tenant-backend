@@ -40,6 +40,10 @@ import {
   monthStartDayCO,
   weekStartDayCO,
 } from '../common/date.util';
+import {
+  PAID_SPLIT_WHERE,
+  SERVICE_METHOD,
+} from '../restaurant/modules/orders/service-payment';
 
 /**
  * El restaurante guarda el medio en minúscula ('cash' | 'card' | 'transfer' |
@@ -250,6 +254,7 @@ export class FinanceService {
       barberPayments,
       retailPayments,
       retailReturns,
+      serviceItems,
     ] = await Promise.all([
       includeRestaurant
         ? this.prisma.paymentSplit.findMany({
@@ -258,6 +263,7 @@ export class FinanceService {
               // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
               // pero no cuentan como ingreso.
               order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
+              ...PAID_SPLIT_WHERE,
               paidAt: { gte: range.from, lte: range.to },
             },
             include: {
@@ -350,6 +356,21 @@ export class FinanceService {
             include: { items: true },
           })
         : Promise.resolve([] as DashboardRetailReturn[]),
+      // Lo que se sirvió sin cobrar (come el dueño, una cortesía): no es
+      // ingreso, pero su costo sí pesa en la utilidad.
+      includeRestaurant
+        ? this.prisma.paymentSplitItem.findMany({
+            where: {
+              split: {
+                tenantId: ctx.tenantId,
+                order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
+                contributions: { some: { method: SERVICE_METHOD } },
+                paidAt: { gte: range.from, lte: range.to },
+              },
+            },
+            select: { qty: true, unitCostCOP: true },
+          })
+        : Promise.resolve([] as { qty: number; unitCostCOP: number | null }[]),
     ]);
 
     // El precio congelado en la cita manda sobre el del catálogo: reprecio o
@@ -451,7 +472,11 @@ export class FinanceService {
         ),
       0,
     );
-    const cogsCOP = cogs.cogsCOP + returnsCogsCOP;
+    const serviceCostCOP = serviceItems.reduce(
+      (acc, item) => acc + (item.unitCostCOP ?? 0) * item.qty,
+      0,
+    );
+    const cogsCOP = cogs.cogsCOP + returnsCogsCOP + serviceCostCOP;
     const grossProfitCOP = revenue - cogsCOP;
     const grossMarginPct =
       revenue > 0 ? Math.round((grossProfitCOP / revenue) * 1000) / 10 : 0;
@@ -1259,6 +1284,8 @@ export class FinanceService {
                 // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
               // pero no cuentan como ingreso.
               order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
+                // Lo servido sin cobrar no movió plata.
+                ...PAID_SPLIT_WHERE,
                 paidAt: window,
               },
               select: {
@@ -1838,6 +1865,7 @@ export class FinanceService {
               // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
               // pero no cuentan como ingreso.
               order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
+              ...PAID_SPLIT_WHERE,
               paidAt: { gte: from, lt: to },
             },
             _sum: { totalCOP: true },

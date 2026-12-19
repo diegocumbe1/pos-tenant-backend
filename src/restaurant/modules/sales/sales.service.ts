@@ -12,6 +12,7 @@ import { dayStartCO, dayEndCO } from '../../../common/date.util';
 import { buildAttention } from './service-attention';
 import { buildWaiterRanking } from './waiter-ranking';
 import { OrderEventsService } from '../order-events/order-events.service';
+import { isServiceSplit, serviceTotalCOP } from '../orders/service-payment';
 import { computeTimings } from './sales-timings';
 import { CreateClaimDto } from './dto/create-claim.dto';
 
@@ -63,6 +64,12 @@ export class SalesService {
       select: {
         id: true,
         totalCOP: true,
+        paymentSplits: {
+          select: {
+            totalCOP: true,
+            contributions: { select: { method: true } },
+          },
+        },
         events: {
           where: {
             type: {
@@ -79,7 +86,13 @@ export class SalesService {
         },
       },
     });
-    return buildWaiterRanking(orders);
+    // Atender un servicio cuenta como mesa atendida, pero no como venta.
+    return buildWaiterRanking(
+      orders.map((o) => ({
+        ...o,
+        totalCOP: (o.totalCOP ?? 0) - serviceTotalCOP(o.paymentSplits),
+      })),
+    );
   }
 
   async daily(ctx: TenantContext, from?: string, to?: string) {
@@ -94,6 +107,7 @@ export class SalesService {
       {
         businessDay: string;
         salesCount: number;
+        serviceCount: number;
         itemsCount: number;
         totalCOP: number;
         byMethod: Map<string, { total: number; count: number }>;
@@ -107,14 +121,20 @@ export class SalesService {
         {
           businessDay: day,
           salesCount: 0,
+          serviceCount: 0,
           itemsCount: 0,
           totalCOP: 0,
           byMethod: new Map<string, { total: number; count: number }>(),
         };
       const subtotal = o.items.reduce((s, i) => s + i.priceCOP * i.qty, 0);
       entry.salesCount += 1;
+      if (o.paymentSplits.length > 0 && o.paymentSplits.every(isServiceSplit)) {
+        entry.serviceCount += 1;
+      }
       entry.itemsCount += o.items.reduce((s, i) => s + i.qty, 0);
-      entry.totalCOP += o.totalCOP ?? subtotal;
+      // Lo recaudado: el servicio se ve en `byMethod`, pero no suma.
+      entry.totalCOP +=
+        (o.totalCOP ?? subtotal) - serviceTotalCOP(o.paymentSplits);
       for (const split of o.paymentSplits) {
         for (const c of split.contributions) {
           const m = entry.byMethod.get(c.method) ?? { total: 0, count: 0 };
@@ -130,6 +150,7 @@ export class SalesService {
     const summaries = [...byDay.values()].map((e) => ({
       businessDay: e.businessDay,
       salesCount: e.salesCount,
+      serviceCount: e.serviceCount,
       itemsCount: e.itemsCount,
       totalCOP: e.totalCOP,
       byMethod: [...e.byMethod].map(([method, v]) => ({
@@ -231,6 +252,21 @@ export class SalesService {
       (s, i) => s + i.priceCOP * i.qty,
       0,
     );
+    // Unidades que se sirvieron sin cobrar, para que el desglose por producto
+    // cuente lo que salió sin inflar lo vendido.
+    const serviceQty = new Map<string, number>();
+    for (const split of order.paymentSplits.filter(isServiceSplit)) {
+      for (const i of split.items) {
+        serviceQty.set(i.productId, (serviceQty.get(i.productId) ?? 0) + i.qty);
+      }
+    }
+    const takeServiceQty = (productId: string, qty: number) => {
+      const taken = Math.min(qty, serviceQty.get(productId) ?? 0);
+      if (taken > 0) {
+        serviceQty.set(productId, serviceQty.get(productId)! - taken);
+      }
+      return taken;
+    };
     const payments = order.paymentSplits.flatMap((split) =>
       split.contributions.map((c) => ({
         method: c.method,
@@ -257,6 +293,7 @@ export class SalesService {
         name: i.name,
         qty: i.qty,
         priceCOP: i.priceCOP,
+        serviceQty: takeServiceQty(i.productId, i.qty),
       })),
       payments,
       subtotalCOP,

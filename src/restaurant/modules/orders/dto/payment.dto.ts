@@ -6,11 +6,12 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
 
-const PAYMENT_METHODS = ['cash', 'qr', 'transfer', 'card'] as const;
+const PAYMENT_METHODS = ['cash', 'qr', 'transfer', 'card', 'service'] as const;
 const CARD_TYPES = ['credit', 'debit'] as const;
 
 export class PaymentContributionDto {
@@ -69,4 +70,10 @@ export class RegisterPaymentDto {
   @IsInt()
   @Min(0)
   totalCOP: number;
+
+  // Solo en un pago de servicio: para quién fue ("Don Carlos, dueño").
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  serviceNote?: string;
 }

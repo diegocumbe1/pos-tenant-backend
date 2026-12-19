@@ -18,6 +18,7 @@ import { RegisterPaymentDto } from './dto/payment.dto';
 import { VoidOrderDto } from './dto/void-order.dto';
 import { CancelKitchenTicketDto } from './dto/cancel-kitchen-ticket.dto';
 import { CancelOrderItemDto } from './dto/cancel-order-item.dto';
+import { SERVICE_METHOD } from './service-payment';
 import {
   KITCHEN_TICKET_UPDATED,
   KitchenTicketUpdatedEvent,
@@ -1008,6 +1009,23 @@ export class OrdersService {
         'Payment contributions must equal totalCOP',
       );
     }
+    const isService = dto.contributions.some(
+      (c) => c.method === SERVICE_METHOD,
+    );
+    // Registrar una cuenta sin cobrarla la saca de la caja: solo el dueño.
+    if (isService && !ctx.isRoot && ctx.roleCode !== 'OWNER') {
+      throw new ForbiddenException(
+        'Solo el dueño puede marcar una cuenta como servicio.',
+      );
+    }
+    if (
+      isService &&
+      dto.contributions.some((c) => c.method !== SERVICE_METHOD)
+    ) {
+      throw new UnprocessableEntityException(
+        'Un servicio no se mezcla con otros medios: divide la cuenta y cobra el resto aparte',
+      );
+    }
     const totalItems = dto.items.reduce(
       (sum, item) => sum + item.priceCOP * item.qty,
       0,
@@ -1068,6 +1086,11 @@ export class OrdersService {
           orderId: id,
           actor: ctx,
           type: OrderEventType.PAYMENT_REGISTERED,
+          note: isService
+            ? ['Servicio (no se cobró)', dto.serviceNote?.trim()]
+                .filter(Boolean)
+                .join(': ')
+            : undefined,
           metadata: {
             totalCOP: dto.totalCOP,
             contributions,
@@ -1201,10 +1224,10 @@ export class OrdersService {
         terminalId,
         dto.cashSessionId,
         paymentSplits.flatMap((split) =>
-          split.contributions.map((c) => ({
-            method: c.method,
-            amount: c.amount,
-          })),
+          split.contributions
+            // Lo servido sin cobrar no entró al cajón.
+            .filter((c) => c.method !== SERVICE_METHOD)
+            .map((c) => ({ method: c.method, amount: c.amount })),
         ),
         id,
       );

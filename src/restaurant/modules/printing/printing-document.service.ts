@@ -1,3 +1,4 @@
+import { SERVICE_METHOD } from '../orders/service-payment';
 import { Injectable } from '@nestjs/common';
 import { PrintDocumentType, PrinterTarget } from '@prisma/client';
 import { PrintBlock, PrintDocument } from './printing.types';
@@ -156,7 +157,12 @@ export class PrintingDocumentService {
     blocks.push({ kind: 'feed', lines: 1 });
 
     for (const pay of input.payments) {
-      const label = pay.cardType ? `${pay.method} (${pay.cardType})` : pay.method;
+      const label =
+        pay.method === SERVICE_METHOD
+          ? 'Servicio (no se cobra)'
+          : pay.cardType
+            ? `${pay.method} (${pay.cardType})`
+            : pay.method;
       blocks.push({ kind: 'row', left: this.capitalize(label), right: COP.format(pay.amount) });
       if (pay.method === 'cash' && pay.cashReceived != null && pay.cashReceived > pay.amount) {
         blocks.push({ kind: 'row', left: '  Recibido', right: COP.format(pay.cashReceived) });
