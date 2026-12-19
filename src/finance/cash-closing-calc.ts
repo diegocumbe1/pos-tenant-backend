@@ -74,6 +74,25 @@ export interface ChainEntry {
 const net = (row: CashMovement) =>
   row.direction === 'IN' ? row.amountCOP : -row.amountCOP;
 
+/** Cuánto entró por ventas con cada medio: contra esto se cuenta la caja. */
+export function collectedByMethod(
+  rows: CashMovement[],
+): Array<{ method: string; amountCOP: number; count: number }> {
+  const byMethod = new Map<
+    string,
+    { method: string; amountCOP: number; count: number }
+  >();
+  for (const row of rows) {
+    if (row.origin !== 'SALES' || row.direction !== 'IN') continue;
+    const method = row.method?.toUpperCase() ?? 'UNKNOWN';
+    const item = byMethod.get(method) ?? { method, amountCOP: 0, count: 0 };
+    item.amountCOP += row.amountCOP;
+    item.count += 1;
+    byMethod.set(method, item);
+  }
+  return [...byMethod.values()].sort((a, b) => b.amountCOP - a.amountCOP);
+}
+
 /** Un cobro sin cuenta explícita cae en la cuenta por defecto de su medio. */
 export function rowAccount(
   row: CashMovement,

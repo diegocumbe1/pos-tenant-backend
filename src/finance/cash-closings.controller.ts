@@ -21,6 +21,10 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PasswordSetGuard } from '../auth/guards/password-set.guard';
 import { PermissionsGuard } from '../auth/guards/permissions.guard';
 import { TenantGuard } from '../auth/guards/tenant.guard';
+import {
+  PlanFeatureGuard,
+  RequirePlanFeature,
+} from '../platform/guards/plan-feature.guard';
 import { TenantContext } from '../auth/types/tenant-context.interface';
 import { CashClosingsService } from './cash-closings.service';
 import {
@@ -36,7 +40,8 @@ import {
 @ApiBearerAuth()
 @ApiSecurity('X-Tenant-Id')
 @ApiSecurity('X-Branch-Id')
-@UseGuards(JwtAuthGuard, PasswordSetGuard, TenantGuard, PermissionsGuard)
+@UseGuards(JwtAuthGuard, PasswordSetGuard, TenantGuard, PermissionsGuard, PlanFeatureGuard)
+@RequirePlanFeature('cashClosing')
 @RequirePermissions('restaurant:finance:read')
 @Controller('finance/cash')
 export class CashClosingsController {

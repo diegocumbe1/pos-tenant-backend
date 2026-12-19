@@ -23,6 +23,8 @@ export const PLAN_FEATURES = {
     kitchenDisplay: false,
     splitPayments: false,
     inventory: false,
+    // Cierre de caja (Finanzas → Caja): en todos los planes, apagable en el backoffice
+    cashClosing: true,
     // Roles habilitados
     kitchenRole: false,
     rbacEditable: false,
@@ -54,6 +56,7 @@ export const PLAN_FEATURES = {
     kitchenDisplay: true,
     splitPayments: true,
     inventory: true,
+    cashClosing: true,
     kitchenRole: true,
     rbacEditable: true,
     aiChat: true,
@@ -80,6 +83,7 @@ export const PLAN_FEATURES = {
     kitchenDisplay: true,
     splitPayments: true,
     inventory: true,
+    cashClosing: true,
     kitchenRole: true,
     rbacEditable: true,
     aiChat: true,

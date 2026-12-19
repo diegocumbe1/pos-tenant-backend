@@ -18,6 +18,7 @@ import { CapitalService } from './capital.service';
 import {
   CASH_SHORTAGE_CATEGORY,
   closingHints,
+  collectedByMethod,
   computeChain,
   currentBalances,
   monthlyHistory,
@@ -388,6 +389,7 @@ export class CashClosingsService {
       composition: [...composition.values()].sort(
         (a, b) => b.amountCOP - a.amountCOP,
       ),
+      collectedByMethod: collectedByMethod(entry.rows),
       movements: entry.rows
         .filter((r) => r.origin !== 'SALES')
         .sort((a, b) => b.at.getTime() - a.at.getTime())

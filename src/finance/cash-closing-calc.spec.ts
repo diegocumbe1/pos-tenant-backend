@@ -1,4 +1,5 @@
 import {
+  collectedByMethod,
   closingHints,
   computeChain,
   currentBalances,
@@ -369,5 +370,26 @@ describe('qué pudo pasar', () => {
     const hint = hints.find((h) => h.code === 'REPEATED_SHORTAGE');
     expect(hint?.confidence).toBe('HIGH');
     expect(hint?.title).toContain('3');
+  });
+});
+
+describe('collectedByMethod', () => {
+  it('suma solo lo cobrado por ventas, por medio', () => {
+    const at = new Date('2026-12-18T17:00:00Z');
+    const base = { at, category: 'SALES' } as const;
+    expect(
+      collectedByMethod([
+        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 100, method: 'cash' },
+        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 50, method: 'CASH' },
+        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 400, method: 'TRANSFER' },
+        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 10 },
+        { ...base, direction: 'OUT', origin: 'SALES', amountCOP: 70 },
+        { ...base, direction: 'OUT', origin: 'EXPENSE', amountCOP: 30 },
+      ]),
+    ).toEqual([
+      { method: 'TRANSFER', amountCOP: 400, count: 1 },
+      { method: 'CASH', amountCOP: 150, count: 2 },
+      { method: 'UNKNOWN', amountCOP: 10, count: 1 },
+    ]);
   });
 });

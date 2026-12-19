@@ -17,7 +17,9 @@ import { CreateClaimDto } from './dto/create-claim.dto';
 
 const SALE_INCLUDE = {
   items: true,
-  table: { select: { code: true } },
+  table: {
+    select: { code: true, areaId: true, area: { select: { name: true } } },
+  },
   waiter: { select: { name: true } },
   paymentSplits: { include: { contributions: true, items: true } },
   events: true,
@@ -246,6 +248,9 @@ export class SalesService {
       terminalId: order.terminalId ?? undefined,
       orderId: order.id,
       tableCode: order.table?.code ?? undefined,
+      // Zona ACTUAL de la mesa: la orden no guarda en cuál estaba al venderse.
+      areaId: order.table?.areaId ?? null,
+      areaName: order.table?.area?.name ?? null,
       waiterName: order.waiter?.name ?? undefined,
       items: order.items.map((i) => ({
         productId: i.productId,
