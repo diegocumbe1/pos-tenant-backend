@@ -6,11 +6,7 @@ import {
 import { ExpenseTemplate, Prisma } from '@prisma/client';
 import { TenantContext } from '../auth/types/tenant-context.interface';
 import { PrismaService } from '../prisma/prisma.service';
-import {
-  addCalendarDaysCO,
-  calendarDayCO,
-  dayStartCO,
-} from '../common/date.util';
+import { addCalendarDaysCO, calendarDayCO } from '../common/date.util';
 import { toExpenseDto } from './expense-dto';
 import { resolveNature } from './expense-nature';
 import { occurrencesBetween } from './expense-recurrence';
@@ -23,6 +19,7 @@ import {
   PayExpenseOccurrenceDto,
   UpdateExpenseTemplateDto,
 } from './dto/expense-template.dto';
+import { closingsOfDay, movementInstant, noonCO } from './closing-window';
 
 /** Cuántos días hacia adelante se muestran como "próximos". */
 const UPCOMING_DAYS = 31;
@@ -33,11 +30,6 @@ const UPCOMING_DAYS = 31;
  * es un dato que se corrige a mano.
  */
 const OVERDUE_LOOKBACK_DAYS = 365;
-
-/** Mediodía Colombia de un día calendario: la fecha del gasto nunca salta de día. */
-function noonCO(day: string): Date {
-  return new Date(dayStartCO(day).getTime() + 12 * 60 * 60 * 1000);
-}
 
 /**
  * Gastos recurrentes: la plantilla (el contrato) y sus ocurrencias por pagar.
@@ -228,7 +220,12 @@ export class ExpenseTemplatesService {
       }
     }
 
-    const paidOn = dto.paidOn ?? calendarDayCO(new Date());
+    const now = new Date();
+    const paidDay = noonCO(dto.paidOn ?? calendarDayCO(now));
+    const incurredAt = movementInstant(paidDay, {
+      closings: await closingsOfDay(this.prisma, ctx, paidDay),
+      now,
+    });
     try {
       const expense = await this.prisma.expense.create({
         data: {
@@ -240,7 +237,7 @@ export class ExpenseTemplatesService {
             dto.amountCOP ??
             Math.max(0, template.amountCOP - (dto.discountCOP ?? 0)),
           discountCOP: dto.discountCOP || null,
-          incurredAt: noonCO(paidOn),
+          incurredAt,
           frequency: template.frequency,
           isRecurring: true,
           nature: template.nature,

@@ -16,6 +16,11 @@ import {
   LedgerQueryDto,
   UpdateLedgerEntryDto,
 } from './dto/ledger.dto';
+import {
+  closingsOfDay,
+  editedInstant,
+  movementInstant,
+} from '../finance/closing-window';
 
 /** Movimientos de nómina que son salida de caja y por eso gasto. */
 const EXPENSE_TYPES: LedgerEntryType[] = ['PAYMENT', 'ADVANCE'];
@@ -319,13 +324,29 @@ export class StaffCompensationService {
       await tx.expense.deleteMany({ where: { id, tenantId: entry.tenantId } });
       return;
     }
+    // Pagar la nómina después de cerrar caja no descuadra ese cierre.
+    const current = await tx.expense.findUnique({
+      where: { id },
+      select: { incurredAt: true },
+    });
+    const closing = {
+      closings: await closingsOfDay(
+        tx,
+        { tenantId: entry.tenantId, branchId },
+        entry.date,
+      ),
+      now: new Date(),
+    };
+    const incurredAt = current
+      ? editedInstant(entry.date, current.incurredAt, closing)
+      : movementInstant(entry.date, closing);
     const data = {
       tenantId: entry.tenantId,
       branchId,
       category: 'PAYROLL',
       concept: `Nómina ${entry.staffName} · ${entry.type === 'ADVANCE' ? 'adelanto' : 'pago'} ${entry.period}`,
       amountCOP: entry.amount,
-      incurredAt: entry.date,
+      incurredAt,
       sourceType: 'STAFF_LEDGER',
       sourceId: entry.id,
       note:

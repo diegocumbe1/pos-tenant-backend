@@ -4,13 +4,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { TenantContext } from '../auth/types/tenant-context.interface';
 import {
   addCalendarDaysCO,
   calendarDayCO,
   calendarMonthCO,
   dayEndCO,
-  dayStartCO,
   formatCOP,
 } from '../common/date.util';
 import { PrismaService } from '../prisma/prisma.service';
@@ -21,12 +21,22 @@ import {
   collectedByMethod,
   computeChain,
   currentBalances,
+  dailyBreakdown,
   monthlyHistory,
   rowAccount,
+  splitBase,
   type ChainEntry,
   type ClosingAccount,
   type ClosingInput,
 } from './cash-closing-calc';
+import {
+  businessDayOf,
+  closingsOfDay,
+  covers,
+  movementInstant,
+  noonCO,
+  resolveClosingInstant,
+} from './closing-window';
 import {
   AssignAccountDto,
   ClosingLineDto,
@@ -38,13 +48,9 @@ import {
 } from './dto/cash-closing.dto';
 import { FinanceService } from './finance.service';
 
-/** Mediodía Colombia: la fecha del movimiento nunca salta de día. */
-function noonCO(day: string): Date {
-  return new Date(dayStartCO(day).getTime() + 12 * 60 * 60 * 1000);
-}
-
 const SHORTAGE_SOURCE = 'CASH_CLOSING';
 const PREVIEW_ID = '__preview__';
+const SAFE_NAME = 'Caja fuerte';
 
 /**
  * Caja real: cuentas, cierres ("a esta fecha realmente tengo X") y traslados.
@@ -226,11 +232,10 @@ export class CashClosingsService {
     accounts: ClosingAccount[],
   ) {
     if (!chain.length) return [];
-    const firstDay = chain[0].day;
     return rows
       .filter(
         (r) =>
-          calendarDayCO(r.at) > firstDay &&
+          !covers(chain[0], r.at) &&
           !r.outsideBusiness &&
           !rowAccount(r, accounts),
       )
@@ -268,6 +273,10 @@ export class CashClosingsService {
       id: entry.id,
       day: entry.day,
       previousDay: entry.previousDay,
+      closedAt: entry.closedAt.toISOString(),
+      previousClosedAt: entry.previousClosedAt?.toISOString() ?? null,
+      kind: entry.kind,
+      openingCOP: entry.openingCOP,
       isFirst: entry.isFirst,
       countedTotalCOP: entry.countedTotalCOP,
       expectedTotalCOP: entry.expectedTotalCOP,
@@ -278,6 +287,24 @@ export class CashClosingsService {
       unassignedNetCOP: entry.unassignedNetCOP,
       assumedCOP: assumed.get(entry.id) ?? 0,
       lines: entry.lines,
+    };
+  }
+
+  /** Cuánto quedó de base en un cierre y dónde se guardó el resto. */
+  private baseDto(
+    closingId: string,
+    baseCOP: number | null | undefined,
+    transfers: Array<{
+      closingId: string | null;
+      toAccountId: string;
+      amountCOP: number;
+    }>,
+  ) {
+    const stored = transfers.filter((t) => t.closingId === closingId);
+    return {
+      baseCOP: baseCOP ?? null,
+      storedCOP: stored.reduce((s, t) => s + t.amountCOP, 0),
+      storeAccountId: stored[0]?.toAccountId ?? null,
     };
   }
 
@@ -294,7 +321,11 @@ export class CashClosingsService {
         branchId: ctx.branchId,
         deletedAt: null,
       },
-      select: { id: true, note: true, createdAt: true },
+      select: { id: true, note: true, createdAt: true, baseCOP: true },
+    });
+    const branch = await this.prisma.branch.findFirst({
+      where: { id: ctx.branchId, tenantId: ctx.tenantId },
+      select: { cashBaseCOP: true },
     });
     const meta = new Map(closings.map((c) => [c.id, c]));
     const calculatedCOP = rows.reduce(
@@ -308,6 +339,16 @@ export class CashClosingsService {
       today: calendarDayCO(new Date()),
       verified: chain.length > 0,
       lastClosingDay: last?.day ?? null,
+      lastClosedAt: last?.closedAt.toISOString() ?? null,
+      /** La base fija: se sugiere en cada cierre y ahí se puede cambiar. */
+      fixedBaseCOP: branch?.cashBaseCOP ?? null,
+      /** Lo que se ha movido y nadie ha cerrado todavía. */
+      open: {
+        openingCOP: last?.countedTotalCOP ?? 0,
+        days: dailyBreakdown(
+          last ? rows.filter((r) => !covers(last, r.at)) : rows,
+        ),
+      },
       /** Lo que dice Lynko sin contar nada. */
       calculatedCashCOP: calculatedCOP,
       /** Lo calculado + las diferencias: lo contado más lo que se movió después. */
@@ -324,6 +365,7 @@ export class CashClosingsService {
       })),
       closings: [...chain].reverse().map((entry) => ({
         ...this.entryDto(entry, assumed),
+        ...this.baseDto(entry.id, meta.get(entry.id)?.baseCOP, transfers),
         note: meta.get(entry.id)?.note ?? null,
         createdAt: meta.get(entry.id)?.createdAt.toISOString() ?? null,
       })),
@@ -338,6 +380,7 @@ export class CashClosingsService {
         toName: names.get(t.toAccountId) ?? '',
         amountCOP: t.amountCOP,
         note: t.note,
+        closingId: t.closingId,
       })),
     };
   }
@@ -390,6 +433,7 @@ export class CashClosingsService {
         (a, b) => b.amountCOP - a.amountCOP,
       ),
       collectedByMethod: collectedByMethod(entry.rows),
+      days: dailyBreakdown(entry.rows, entry.day),
       movements: entry.rows
         .filter((r) => r.origin !== 'SALES')
         .sort((a, b) => b.at.getTime() - a.at.getTime())
@@ -406,15 +450,26 @@ export class CashClosingsService {
 
   // ─── Cierres ───────────────────────────────────────────────────────────────
 
-  private resolveDay(day?: string) {
-    const today = calendarDayCO(new Date());
-    const resolved = day ?? today;
-    if (resolved > today) {
+  /** Qué día es y a qué hora se contó. Sin nada: ahora mismo. */
+  private resolveCut(dto: ClosingPreviewDto) {
+    const now = new Date();
+    const day = dto.day ?? businessDayOf(now);
+    if (day > calendarDayCO(now)) {
       throw new BadRequestException(
         'No se puede cerrar un día que no ha llegado',
       );
     }
-    return resolved;
+    const closedAt = dto.closedAt
+      ? new Date(dto.closedAt)
+      : resolveClosingInstant(day, dto.time, now);
+    if (calendarDayCO(closedAt) !== day && businessDayOf(closedAt) !== day) {
+      throw new BadRequestException('La hora no corresponde a ese día');
+    }
+    // Un minuto de margen: la hora se escribe sin segundos.
+    if (closedAt.getTime() > now.getTime() + 60_000) {
+      throw new BadRequestException('Esa hora todavía no ha llegado');
+    }
+    return { day, closedAt };
   }
 
   /** Se cuentan TODAS las cuentas activas: si no, la diferencia no dice nada. */
@@ -431,11 +486,8 @@ export class CashClosingsService {
   }
 
   /** Arma el cierre sin guardarlo, entre los que ya existen. */
-  private async simulate(
-    ctx: TenantContext,
-    day: string,
-    lines: ClosingLineDto[],
-  ) {
+  private async simulate(ctx: TenantContext, dto: ClosingPreviewDto) {
+    const { lines } = dto;
     const accounts = await this.accounts(ctx);
     this.assertLines(accounts, lines);
     const missing = accounts.filter(
@@ -447,12 +499,31 @@ export class CashClosingsService {
       );
     }
     const existing = await this.finance.closingInputs(ctx);
-    const replaced = existing.find((c) => c.day === day);
+    let replaced: ClosingInput | undefined;
+    let cut: { day: string; closedAt: Date };
+    if (dto.correctsId) {
+      replaced = existing.find((c) => c.id === dto.correctsId);
+      if (!replaced) throw new NotFoundException('Ese cierre no existe');
+      // Corregir es volver a escribir lo contado: el corte no se mueve.
+      cut = { day: replaced.day, closedAt: replaced.closedAt! };
+    } else {
+      cut = this.resolveCut(dto);
+      // Una app sin actualizar no manda `kind`: para ella hay un cierre por día.
+      if (!dto.kind) {
+        replaced = existing
+          .filter((c) => c.day === cut.day)
+          .sort((a, b) => b.closedAt!.getTime() - a.closedAt!.getTime())[0];
+      }
+    }
+    const others = existing.filter((c) => c.id !== replaced?.id);
+    const kind = dto.kind ?? replaced?.kind ?? 'DAY';
+    this.assertOrder(others, cut);
     const inputs: ClosingInput[] = [
-      ...existing.filter((c) => c.day !== day),
+      ...others,
       {
         id: PREVIEW_ID,
-        day,
+        ...cut,
+        kind,
         expectedTotalCOP: 0,
         lines: lines.map((l) => ({
           accountId: l.accountId,
@@ -466,14 +537,30 @@ export class CashClosingsService {
     return { accounts, chain, entry, replaced };
   }
 
+  /** Los cierres van uno detrás del otro: ni a la misma hora ni cruzados. */
+  private assertOrder(
+    others: ClosingInput[],
+    cut: { day: string; closedAt: Date },
+  ) {
+    const at = cut.closedAt.getTime();
+    for (const other of others) {
+      const otherAt = other.closedAt!.getTime();
+      if (otherAt === at) {
+        throw new ConflictException(
+          'Ya hay un cierre a esa misma hora: corrígelo o escribe otra hora',
+        );
+      }
+      if (otherAt < at ? other.day > cut.day : other.day < cut.day) {
+        throw new BadRequestException(
+          `Ese cierre se cruza con el del ${other.day}: revisa el día y la hora`,
+        );
+      }
+    }
+  }
+
   /** "Revisar": muestra si cuadra y qué pudo pasar, sin guardar nada. */
   async preview(ctx: TenantContext, dto: ClosingPreviewDto) {
-    const day = this.resolveDay(dto.day);
-    const { accounts, chain, entry, replaced } = await this.simulate(
-      ctx,
-      day,
-      dto.lines,
-    );
+    const { accounts, chain, entry, replaced } = await this.simulate(ctx, dto);
     return {
       ...this.entryDto(entry, new Map()),
       replacesExisting: !!replaced,
@@ -482,13 +569,17 @@ export class CashClosingsService {
   }
 
   async create(ctx: TenantContext, dto: CreateClosingDto) {
-    const day = this.resolveDay(dto.day);
-    const { entry, replaced } = await this.simulate(ctx, day, dto.lines);
-    if (replaced && !dto.replace) {
-      throw new ConflictException(`Ya hay un cierre del ${day}`);
+    const { accounts, entry, replaced } = await this.simulate(ctx, dto);
+    if (replaced && !dto.correctsId && !dto.replace) {
+      throw new ConflictException(`Ya hay un cierre del ${entry.day}`);
     }
+    const stash = this.planBase(dto, accounts);
     const created = await this.prisma.$transaction(async (tx) => {
       if (replaced) {
+        await tx.moneyTransfer.updateMany({
+          where: { tenantId: ctx.tenantId, closingId: replaced.id },
+          data: { deletedAt: new Date() },
+        });
         await tx.cashClosing.update({
           where: { id: replaced.id },
           data: { deletedAt: new Date() },
@@ -499,9 +590,12 @@ export class CashClosingsService {
         data: {
           tenantId: ctx.tenantId,
           branchId: ctx.branchId,
-          day,
+          day: entry.day,
+          closedAt: entry.closedAt,
+          kind: entry.kind,
           expectedTotalCOP: entry.expectedTotalCOP,
           countedTotalCOP: entry.countedTotalCOP,
+          baseCOP: dto.baseCOP ?? null,
           note: dto.note?.trim() || null,
           userId: ctx.userId,
           lines: {
@@ -523,19 +617,103 @@ export class CashClosingsService {
           data: { sourceId: closing.id },
         });
       }
+      if (stash.length) {
+        const toAccountId =
+          dto.storeAccountId ?? (await this.safeAccount(tx, ctx, accounts));
+        await tx.moneyTransfer.createMany({
+          data: stash.map((move) => ({
+            tenantId: ctx.tenantId,
+            branchId: ctx.branchId,
+            fromAccountId: move.accountId,
+            toAccountId,
+            amountCOP: move.amountCOP,
+            // Se guarda después de contar: lo contado no cambia.
+            occurredAt: new Date(entry.closedAt.getTime() + 1000),
+            note: 'Guardado al cerrar caja',
+            closingId: closing.id,
+            userId: ctx.userId,
+          })),
+        });
+      }
+      if (dto.keepBase && dto.baseCOP !== undefined) {
+        await tx.branch.updateMany({
+          where: { id: ctx.branchId, tenantId: ctx.tenantId },
+          data: { cashBaseCOP: dto.baseCOP },
+        });
+      }
       return closing;
     });
     return this.detail(ctx, created.id);
   }
 
+  /** Qué se saca del cajón para dejar solo la base. */
+  private planBase(
+    dto: CreateClosingDto,
+    accounts: Array<ClosingAccount & { isActive: boolean }>,
+  ) {
+    if (dto.baseCOP === undefined) return [];
+    const { cashCOP, moves } = splitBase(dto.lines, accounts, dto.baseCOP);
+    if (dto.baseCOP > cashCOP) {
+      throw new BadRequestException(
+        `La base no puede ser mayor que el efectivo contado (${formatCOP(cashCOP)})`,
+      );
+    }
+    if (dto.storeAccountId) {
+      const target = accounts.find((a) => a.id === dto.storeAccountId);
+      if (!target?.isActive) {
+        throw new BadRequestException('Esa cuenta no existe');
+      }
+      if (target.type === 'CASH') {
+        throw new BadRequestException(
+          'Guarda el resto fuera del cajón: en la caja fuerte o en el banco',
+        );
+      }
+    }
+    return moves;
+  }
+
+  /** La caja fuerte, creada la primera vez que se guarda algo en ella. */
+  private async safeAccount(
+    tx: Prisma.TransactionClient,
+    ctx: TenantContext,
+    accounts: Array<{ id: string; name: string; isActive: boolean }>,
+  ) {
+    const existing = accounts.find(
+      (a) => a.name.toLowerCase() === SAFE_NAME.toLowerCase(),
+    );
+    if (existing) {
+      // Con ese nombre siempre es "lo guardado", aunque la hayan desactivado.
+      await tx.moneyAccount.update({
+        where: { id: existing.id },
+        data: { isActive: true, type: 'OTHER' },
+      });
+      return existing.id;
+    }
+    const created = await tx.moneyAccount.create({
+      data: {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        name: SAFE_NAME,
+        type: 'OTHER',
+        sortOrder: accounts.length,
+      },
+    });
+    return created.id;
+  }
+
   async detail(ctx: TenantContext, id: string) {
     const accounts = await this.accounts(ctx);
-    const { chain } = await this.loadChain(ctx, accounts);
+    const { chain, transfers } = await this.loadChain(ctx, accounts);
     const entry = chain.find((e) => e.id === id);
     if (!entry) throw new NotFoundException('Ese cierre no existe');
     const assumed = await this.assumedByClosing(ctx);
+    const saved = await this.prisma.cashClosing.findUnique({
+      where: { id },
+      select: { baseCOP: true },
+    });
     return {
       ...this.entryDto(entry, assumed),
+      ...this.baseDto(id, saved?.baseCOP, transfers),
       ...(await this.explain(ctx, chain, entry, accounts)),
     };
   }
@@ -554,6 +732,11 @@ export class CashClosingsService {
     await this.prisma.$transaction([
       this.prisma.cashClosing.update({
         where: { id },
+        data: { deletedAt: new Date() },
+      }),
+      // Lo que se guardó al cerrar vuelve a estar en el cajón.
+      this.prisma.moneyTransfer.updateMany({
+        where: { tenantId: ctx.tenantId, closingId: id },
         data: { deletedAt: new Date() },
       }),
       // El gasto "Faltante de caja" solo existía por este cierre.
@@ -592,6 +775,14 @@ export class CashClosingsService {
       },
       select: { id: true, amountCOP: true },
     });
+    // Con la hora del cierre: si ese día hubo varias jornadas, es de esta y no de
+    // la primera. Sin pasarse de su día, salvo que la jornada sea de madrugada.
+    const dayEnd = dayEndCO(entry.day);
+    const incurredAt =
+      entry.closedAt > dayEnd &&
+      (!entry.previousClosedAt || entry.previousClosedAt < dayEnd)
+        ? dayEnd
+        : entry.closedAt;
     const expenseId = already?.id ?? `cashshort_${id}`;
     const amountCOP = (already?.amountCOP ?? 0) - entry.differenceCOP;
     const data = {
@@ -600,7 +791,7 @@ export class CashClosingsService {
       category: CASH_SHORTAGE_CATEGORY,
       concept: `Faltante de caja del ${entry.day}`,
       amountCOP,
-      incurredAt: noonCO(entry.day),
+      incurredAt,
       sourceType: SHORTAGE_SOURCE,
       sourceId: id,
       // Esa plata no salió de una cuenta: desapareció. Cuenta en el total, y no
@@ -655,6 +846,12 @@ export class CashClosingsService {
       },
     });
     if (found !== 2) throw new BadRequestException('Esa cuenta no existe');
+    const day = noonCO(dto.occurredOn);
+    const occurredAt = movementInstant(day, {
+      closings: await closingsOfDay(this.prisma, ctx, day),
+      beforeClosing: dto.beforeClosing,
+      now: new Date(),
+    });
     return this.prisma.moneyTransfer.create({
       data: {
         tenantId: ctx.tenantId,
@@ -662,7 +859,7 @@ export class CashClosingsService {
         fromAccountId: dto.fromAccountId,
         toAccountId: dto.toAccountId,
         amountCOP: dto.amountCOP,
-        occurredAt: noonCO(dto.occurredOn),
+        occurredAt,
         note: dto.note?.trim() || null,
         userId: ctx.userId,
       },
@@ -676,6 +873,8 @@ export class CashClosingsService {
         tenantId: ctx.tenantId,
         branchId: ctx.branchId,
         deletedAt: null,
+        // El de una base se deshace corrigiendo o borrando su cierre.
+        closingId: null,
       },
       data: { deletedAt: new Date() },
     });

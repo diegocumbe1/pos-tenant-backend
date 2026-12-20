@@ -125,7 +125,9 @@ export class OrdersService {
         `Table is not available (status: ${table.status})`,
       );
 
-    const productIds = items.map((i) => i.productId);
+    // Sin repetir: el mismo producto puede venir en varias líneas (normal y con
+    // opciones) y la consulta lo devuelve una sola vez.
+    const productIds = [...new Set(items.map((i) => i.productId))];
     const products = await this.prisma.product.findMany({
       where: {
         id: { in: productIds },
@@ -223,22 +225,36 @@ export class OrdersService {
   async addItems(ctx: TenantContext, id: string, dto: AddItemsDto) {
     const order = await this.assertOpenOrder(id, ctx.tenantId);
 
-    const productIds = dto.items.map((i) => i.productId);
-    const products = await this.prisma.product.findMany({
-      where: {
-        id: { in: productIds },
-        tenantId: ctx.tenantId,
-        deletedAt: null,
-      },
-    });
-    if (products.length !== productIds.length)
-      throw new NotFoundException('One or more products not found');
-
-    const productMap = new Map(products.map((p) => [p.id, p]));
     // Identidad por LÍNEA (lineKey), no por producto: el mismo producto puede
     // venir en varias líneas con distintas notas/opciones y cada una es una
     // fila independiente.
     const existingByKey = new Map(order.items.map((i) => [i.lineKey, i]));
+
+    // Solo las líneas nuevas necesitan el catálogo (nombre y precio). Se cuentan
+    // productos distintos, no líneas: comparar contra las líneas rechazaba la mesa
+    // entera cuando un producto iba dos veces. Y un producto borrado del catálogo
+    // que ya estaba en la mesa no debe impedir agregar otros.
+    const productIds = [
+      ...new Set(
+        dto.items
+          .filter((item) => !existingByKey.has(this.lineKeyOf(item)))
+          .map((item) => item.productId),
+      ),
+    ];
+    const products =
+      productIds.length > 0
+        ? await this.prisma.product.findMany({
+            where: {
+              id: { in: productIds },
+              tenantId: ctx.tenantId,
+              deletedAt: null,
+            },
+          })
+        : [];
+    if (products.length !== productIds.length)
+      throw new NotFoundException('One or more products not found');
+
+    const productMap = new Map(products.map((p) => [p.id, p]));
 
     // Semántica aditiva/merge: el payload agrega líneas nuevas y actualiza la
     // cantidad de las que ya existen. Las líneas de la orden que NO vengan en
@@ -1036,6 +1052,24 @@ export class OrdersService {
       );
     }
 
+    // Un pago mayor a lo que falta se aceptaba aquí y recién fallaba al cerrar,
+    // con el cobro ya registrado y la mesa trabada.
+    const paid = await this.prisma.paymentSplit.aggregate({
+      where: { orderId: id, tenantId: ctx.tenantId },
+      _sum: { totalCOP: true },
+    });
+    const pendingCOP =
+      order.items.reduce((sum, item) => sum + item.priceCOP * item.qty, 0) -
+      (paid._sum.totalCOP ?? 0);
+    if (dto.totalCOP > pendingCOP) {
+      const cop = (n: number) => `$${n.toLocaleString('es-CO')}`;
+      throw new UnprocessableEntityException(
+        `El cobro (${cop(dto.totalCOP)}) es mayor que lo que falta por pagar (${cop(Math.max(0, pendingCOP))}). Cierra la ventana de cobro y vuelve a abrirla.`,
+      );
+    }
+
+    const paymentNote =
+      (isService ? dto.serviceNote : dto.note)?.trim() || undefined;
     const contributions = this.normalizePaymentContributions(dto.contributions);
     // El costo viaja del OrderItem al PaymentSplitItem: el split es la unidad de
     // ingreso que lee finanzas, así que el costo tiene que ir con él.
@@ -1090,11 +1124,12 @@ export class OrdersService {
             ? ['Servicio (no se cobró)', dto.serviceNote?.trim()]
                 .filter(Boolean)
                 .join(': ')
-            : undefined,
+            : paymentNote,
           metadata: {
             totalCOP: dto.totalCOP,
             contributions,
             items,
+            ...(paymentNote ? { paymentNote } : {}),
           },
         },
         tx,

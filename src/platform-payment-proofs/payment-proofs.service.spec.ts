@@ -71,6 +71,14 @@ function build(over: { claim?: number; createPayment?: jest.Mock } = {}) {
 }
 
 describe('PaymentProofsService', () => {
+  // El periodo sugerido depende de HOY: sin fijarlo, la prueba vence sola.
+  beforeAll(() => {
+    jest.useFakeTimers({ now: PROOF.receivedAt, advanceTimers: true });
+  });
+  afterAll(() => {
+    jest.useRealTimers();
+  });
+
   it('ignora mensajes que no son de la sesión de plataforma', async () => {
     const { service, prisma } = build();
     await service.onMessage({

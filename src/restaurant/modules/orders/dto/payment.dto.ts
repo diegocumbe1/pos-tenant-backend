@@ -76,4 +76,10 @@ export class RegisterPaymentDto {
   @IsString()
   @MaxLength(120)
   serviceNote?: string;
+
+  // Nota interna del cobro ("pagó en efectivo, el vuelto fue por Nequi").
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  note?: string;
 }

@@ -11,6 +11,7 @@ import {
   IsOptional,
   IsString,
   Max,
+  Matches,
   MaxLength,
   Min,
   ValidateIf,
@@ -581,6 +582,74 @@ export class CreatePaymentDto {
   @ValidateNested()
   @Type(() => UpdatePaymentTraceDto)
   trace?: UpdatePaymentTraceDto;
+}
+
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MESSAGE = 'La fecha debe tener el formato AAAA-MM-DD';
+
+/** Anular un pago mal registrado (p. ej. duplicado). */
+export class VoidPaymentDto {
+  @ApiProperty({ example: 'Pago registrado dos veces' })
+  @IsString()
+  @Matches(/\S.*\S.*\S/s, { message: 'Escribe el motivo' })
+  @MaxLength(300)
+  reason!: string;
+
+  @ApiPropertyOptional({
+    example: '2027-01-16',
+    description:
+      'Día en que debe quedar la vigencia de la cuenta. Sin él, no se mueve.',
+  })
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  @Matches(DAY_RE, { message: DAY_MESSAGE })
+  currentPeriodEnd?: string;
+}
+
+/** Corregir los datos de un pago ya registrado. Lo que no llega, no cambia. */
+export class CorrectPaymentDto extends VoidPaymentDto {
+  @ApiPropertyOptional({ example: '2026-12-16' })
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  @Matches(DAY_RE, { message: DAY_MESSAGE })
+  periodStart?: string;
+
+  @ApiPropertyOptional({ example: '2027-01-16' })
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  @Matches(DAY_RE, { message: DAY_MESSAGE })
+  periodEnd?: string;
+
+  @ApiPropertyOptional({ example: '2026-12-19' })
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  @Matches(DAY_RE, { message: DAY_MESSAGE })
+  paidAt?: string;
+
+  @ApiPropertyOptional({ example: 27800 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  amount?: number;
+
+  @ApiPropertyOptional({ example: 'bre_b' })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(40)
+  method?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  reference?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
 }
 
 export class UpsertBillingContactDto {

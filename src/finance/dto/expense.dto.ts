@@ -30,6 +30,15 @@ export class CreateExpenseDto {
   @IsPositive()
   incurredAt!: number;
 
+  /**
+   * Ese día ya se cerró caja: true = fue antes de contar y entra en ese cierre;
+   * false = fue después y cuenta para el siguiente. Sin decirlo: uno de hoy es
+   * posterior y uno de un día pasado es algo que faltó anotar.
+   */
+  @IsOptional()
+  @IsBoolean()
+  beforeClosing?: boolean;
+
   /** Recurrencia (fijo/recurrente). Default ONE_TIME / no recurrente. */
   @IsOptional()
   @IsEnum(ExpenseFrequency)

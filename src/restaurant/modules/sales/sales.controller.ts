@@ -68,6 +68,19 @@ export class SalesController {
     return this.salesService.waiterRanking(ctx, from, to);
   }
 
+  /** Notas escritas al cobrar (cierre de caja). Va antes de ':id'. */
+  @Get('payment-notes')
+  @RequirePermissions('restaurant:sales:read')
+  @ApiQuery({ name: 'after', required: false })
+  @ApiQuery({ name: 'until', required: false })
+  paymentNotes(
+    @CurrentTenant() ctx: TenantContext,
+    @Query('after') after?: string,
+    @Query('until') until?: string,
+  ) {
+    return this.salesService.paymentNotes(ctx, after, until);
+  }
+
   @Get(':id')
   @RequirePermissions('restaurant:sales:read')
   findOne(@CurrentTenant() ctx: TenantContext, @Param('id') id: string) {

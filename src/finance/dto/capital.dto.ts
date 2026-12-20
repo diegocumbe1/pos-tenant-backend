@@ -54,6 +54,15 @@ export class CreateCapitalMovementDto {
   @Matches(/^\d{4}-\d{2}-\d{2}$/)
   occurredOn!: string;
 
+  /**
+   * Ese día ya se cerró caja: true = fue antes de contar y entra en ese cierre;
+   * false = fue después y cuenta para el siguiente. Sin decirlo: uno de hoy es
+   * posterior y uno de un día pasado es algo que faltó anotar.
+   */
+  @IsOptional()
+  @IsBoolean()
+  beforeClosing?: boolean;
+
   /** Aporte en mercancía: capital que no pasa por la caja. */
   @IsOptional()
   @IsBoolean()

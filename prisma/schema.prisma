@@ -171,6 +171,8 @@ model Branch {
   // Datos de pago del negocio (cuenta bancaria, Nequi/Daviplata, QR) que salen
   // en el POS al cobrar y en el recibo. JSON con forma BranchPaymentInfo (FE).
   paymentInfo Json?
+  /// Base fija que se sugiere al cerrar caja. NULL = no maneja base fija.
+  cashBaseCOP Int?
   createdAt   DateTime @default(now())
 
   products                Product[]
@@ -1965,8 +1967,8 @@ model MoneyAccount {
 }
 
 /**
- * "A esta fecha realmente tengo X". Se cierra un DÍA, no una hora: los gastos no
- * guardan hora real. La diferencia NO se guarda como verdad: se recalcula con
+ * "A esta fecha realmente tengo X". Corta en el instante en que se contó
+ * (`closing-window.ts`): puede haber varios por día, uno por jornada. La diferencia NO se guarda como verdad: se recalcula con
  * los movimientos actuales, para que anotar un gasto olvidado la reduzca sola.
  * Lo que se guarda como foto es lo esperado cuando se cerró.
  */
@@ -1974,11 +1976,17 @@ model CashClosing {
   id               String    @id @default(cuid())
   tenantId         String
   branchId         String
-  /// Día calendario Colombia, 'YYYY-MM-DD'.
+  /// Día del negocio en Colombia, 'YYYY-MM-DD': la madrugada cuenta como ayer.
   day              String
+  /// Cuándo se contó. NULL en los cierres viejos: se usa `createdAt`.
+  closedAt         DateTime?
+  /// 'SHIFT' | 'DAY' | 'WEEK' | 'RANGE'. NULL = los viejos, que eran por día.
+  kind             String?
   /// Foto de lo esperado al momento de cerrar (auditoría).
   expectedTotalCOP Int
   countedTotalCOP  Int
+  /// Efectivo que se dejó en el cajón para arrancar. NULL = se dejó todo.
+  baseCOP          Int?
   note             String?
   userId           String?
   createdAt        DateTime  @default(now())
@@ -2018,6 +2026,8 @@ model MoneyTransfer {
   amountCOP     Int
   occurredAt    DateTime
   note          String?
+  /// El cierre que guardó el resto de la base. NULL = traslado a mano.
+  closingId     String?
   userId        String?
   createdAt     DateTime     @default(now())
   deletedAt     DateTime?

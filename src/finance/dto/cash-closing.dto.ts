@@ -8,6 +8,7 @@ import {
   IsBoolean,
   IsEnum,
   IsIn,
+  IsISO8601,
   IsInt,
   IsOptional,
   IsString,
@@ -17,8 +18,10 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
+import { CLOSING_KINDS, type ClosingKind } from '../closing-window';
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** Los medios de cobro que pueden caer en una cuenta por defecto. */
 export const ACCOUNT_METHODS = [
@@ -83,6 +86,33 @@ export class ClosingPreviewDto {
   @Matches(DAY)
   day?: string;
 
+  /**
+   * A qué hora se contó, 'HH:mm' Colombia. Antes de las 5:00 es la madrugada
+   * siguiente a `day`. Sin hora: ahora, o el final del día si es uno anterior.
+   */
+  @IsOptional()
+  @Matches(TIME)
+  time?: string;
+
+  /**
+   * El corte exacto que devolvió la revisión. Al guardar manda sobre `time`: lo
+   * vendido entre revisar y guardar es del siguiente cierre.
+   */
+  @IsOptional()
+  @IsISO8601()
+  closedAt?: string;
+
+  /** Jornada, día, semana o rango. */
+  @IsOptional()
+  @IsIn(CLOSING_KINDS as unknown as string[])
+  kind?: ClosingKind;
+
+  /** El cierre que se corrige: se vuelve a contar lo mismo, a la misma hora. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  correctsId?: string;
+
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(50)
@@ -96,6 +126,23 @@ export class CreateClosingDto extends ClosingPreviewDto {
   @IsString()
   @MaxLength(500)
   note?: string;
+
+  /** Efectivo que queda en el cajón; el resto se guarda. Sin decirlo, queda todo. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  baseCOP?: number;
+
+  /** Dónde se guarda el resto. Sin decirlo, en "Caja fuerte". */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  storeAccountId?: string;
+
+  /** Sugerir esta misma base en los próximos cierres. */
+  @IsOptional()
+  @IsBoolean()
+  keepBase?: boolean;
 
   /** Ya había un cierre ese día y se quiere corregir. */
   @IsOptional()
@@ -118,6 +165,15 @@ export class CreateTransferDto {
 
   @Matches(DAY)
   occurredOn!: string;
+
+  /**
+   * Ese día ya se cerró caja: true = fue antes de contar y entra en ese cierre;
+   * false = fue después y cuenta para el siguiente. Sin decirlo: uno de hoy es
+   * posterior y uno de un día pasado es algo que faltó anotar.
+   */
+  @IsOptional()
+  @IsBoolean()
+  beforeClosing?: boolean;
 
   @IsOptional()
   @IsString()

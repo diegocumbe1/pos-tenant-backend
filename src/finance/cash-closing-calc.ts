@@ -1,4 +1,5 @@
-import { calendarDayCO } from '../common/date.util';
+import { calendarDayCO, dayEndCO } from '../common/date.util';
+import { businessDayOf, covers, isDateOnly } from './closing-window';
 import type { CashMovement } from './finance.service';
 
 /**
@@ -27,6 +28,9 @@ export interface ClosingAccount {
 export interface ClosingInput {
   id: string;
   day: string;
+  /** Cuándo se contó. Sin él, el final del día. */
+  closedAt?: Date;
+  kind?: string | null;
   expectedTotalCOP: number;
   lines: Array<{
     accountId: string;
@@ -55,7 +59,12 @@ export interface ChainEntry {
   id: string;
   day: string;
   previousDay: string | null;
+  closedAt: Date;
+  previousClosedAt: Date | null;
+  kind: string;
   isFirst: boolean;
+  /** Con cuánto arrancó: lo que se contó en el cierre anterior. */
+  openingCOP: number;
   countedTotalCOP: number;
   /** Lo esperado HOY, con los movimientos actuales. */
   expectedTotalCOP: number;
@@ -130,9 +139,13 @@ function netByAccount(
   return { byAccount, unassignedNetCOP };
 }
 
-function inWindow(at: Date, after: string | null, upTo: string) {
-  const day = calendarDayCO(at);
-  return (after === null || day > after) && day <= upTo;
+/** Lo que abarca un cierre: ya estaba al contar, y el anterior no lo tenía. */
+function inWindow(
+  at: Date,
+  previous: { day: string; closedAt: Date } | null,
+  current: { day: string; closedAt: Date },
+) {
+  return covers(current, at) && !(previous && covers(previous, at));
 }
 
 /** Recorre los cierres en orden: cada uno parte de lo que contó el anterior. */
@@ -142,18 +155,18 @@ export function computeChain(
   transfers: TransferInput[],
   accounts: ClosingAccount[],
 ): ChainEntry[] {
-  const sorted = [...closings].sort((a, b) => a.day.localeCompare(b.day));
+  const sorted = closings
+    .map((c) => ({ ...c, closedAt: c.closedAt ?? dayEndCO(c.day) }))
+    .sort((a, b) => a.closedAt.getTime() - b.closedAt.getTime());
   // La diferencia misma nunca entra a calcular lo esperado.
   const base = rows.filter((r) => r.origin !== 'RECONCILIATION');
   const entries: ChainEntry[] = [];
 
   sorted.forEach((closing, index) => {
     const previous = index > 0 ? sorted[index - 1] : null;
-    const windowRows = base.filter((r) =>
-      inWindow(r.at, previous?.day ?? null, closing.day),
-    );
+    const windowRows = base.filter((r) => inWindow(r.at, previous, closing));
     const windowTransfers = transfers.filter((t) =>
-      inWindow(t.occurredAt, previous?.day ?? null, closing.day),
+      inWindow(t.occurredAt, previous, closing),
     );
     const { byAccount, unassignedNetCOP } = netByAccount(
       windowRows,
@@ -170,7 +183,11 @@ export function computeChain(
       id: closing.id,
       day: closing.day,
       previousDay: previous?.day ?? null,
+      closedAt: closing.closedAt,
+      previousClosedAt: previous?.closedAt ?? null,
+      kind: closing.kind ?? 'DAY',
       isFirst: !previous,
+      openingCOP: previousTotal,
       countedTotalCOP,
       expectedTotalCOP,
       differenceCOP: countedTotalCOP - expectedTotalCOP,
@@ -218,6 +235,40 @@ export function differenceRows(chain: ChainEntry[], at: (day: string) => Date) {
     );
 }
 
+/**
+ * De dónde sale lo que se guarda al dejar una base. Primero de donde caen las
+ * ventas en efectivo: así en el cajón quedan las monedas, que sirven de vueltas.
+ */
+export function splitBase(
+  lines: Array<{ accountId: string; countedCOP: number }>,
+  accounts: ClosingAccount[],
+  baseCOP: number,
+): {
+  cashCOP: number;
+  moves: Array<{ accountId: string; amountCOP: number }>;
+} {
+  const cash = lines
+    .map((line) => ({
+      ...line,
+      account: accounts.find((a) => a.id === line.accountId),
+    }))
+    .filter((line) => line.account?.type === 'CASH')
+    .sort(
+      (a, b) =>
+        Number(b.account!.defaultForMethods.includes('CASH')) -
+        Number(a.account!.defaultForMethods.includes('CASH')),
+    );
+  const cashCOP = cash.reduce((s, l) => s + l.countedCOP, 0);
+  let rest = Math.max(0, cashCOP - baseCOP);
+  const moves: Array<{ accountId: string; amountCOP: number }> = [];
+  for (const line of cash) {
+    const amountCOP = Math.min(rest, Math.max(0, line.countedCOP));
+    if (amountCOP > 0) moves.push({ accountId: line.accountId, amountCOP });
+    rest -= amountCOP;
+  }
+  return { cashCOP, moves };
+}
+
 /** Saldo de cada cuenta hoy: lo último contado más lo que se movió después. */
 export function currentBalances(
   last: ChainEntry | null,
@@ -227,11 +278,9 @@ export function currentBalances(
 ) {
   if (!last) return null;
   const since = rows.filter(
-    (r) => r.origin !== 'RECONCILIATION' && calendarDayCO(r.at) > last.day,
+    (r) => r.origin !== 'RECONCILIATION' && !covers(last, r.at),
   );
-  const sinceTransfers = transfers.filter(
-    (t) => calendarDayCO(t.occurredAt) > last.day,
-  );
+  const sinceTransfers = transfers.filter((t) => !covers(last, t.occurredAt));
   const { byAccount, unassignedNetCOP } = netByAccount(
     since,
     sinceTransfers,
@@ -244,6 +293,56 @@ export function currentBalances(
     balances.set(account.id, counted + (byAccount.get(account.id) ?? 0));
   }
   return { balances, unassignedNetCOP };
+}
+
+export interface DayBreakdown {
+  day: string;
+  /** Ventas cobradas en efectivo. */
+  cashSalesCOP: number;
+  /** Ventas cobradas por transferencia, tarjeta y demás medios. */
+  otherSalesCOP: number;
+  expensesCOP: number;
+  /** Aportes, préstamos, retiros y devoluciones: entra menos sale. */
+  otherNetCOP: number;
+}
+
+/**
+ * Qué se movió cada día, del más viejo al más reciente. Con `closingDay`, la
+ * madrugada que entró en ese cierre se suma a su día y no abre uno nuevo.
+ */
+export function dailyBreakdown(
+  rows: CashMovement[],
+  closingDay?: string,
+): DayBreakdown[] {
+  const days = new Map<string, DayBreakdown>();
+  for (const row of rows) {
+    if (row.origin === 'RECONCILIATION') continue;
+    // Una cuenta cobrada a las 12:13 a. m. es de lo vendido esa noche.
+    const own = isDateOnly(row.at)
+      ? calendarDayCO(row.at)
+      : businessDayOf(row.at);
+    const day = closingDay && own > closingDay ? closingDay : own;
+    const item = days.get(day) ?? {
+      day,
+      cashSalesCOP: 0,
+      otherSalesCOP: 0,
+      expensesCOP: 0,
+      otherNetCOP: 0,
+    };
+    if (row.category === 'SALES' && row.direction === 'IN') {
+      if (row.method?.toUpperCase() === 'CASH') {
+        item.cashSalesCOP += row.amountCOP;
+      } else {
+        item.otherSalesCOP += row.amountCOP;
+      }
+    } else if (row.origin === 'EXPENSE') {
+      item.expensesCOP += row.amountCOP;
+    } else {
+      item.otherNetCOP += net(row);
+    }
+    days.set(day, item);
+  }
+  return [...days.values()].sort((a, b) => a.day.localeCompare(b.day));
 }
 
 // ─── Histórico por mes ───────────────────────────────────────────────────────
@@ -399,9 +498,13 @@ export function closingHints(ctx: HintContext): ClosingHint[] {
 
   // Una cuenta da de menos y otra de más por lo mismo: la plata está, pero se
   // anotó donde no era. Puede pasar aunque el total cuadre.
+  // Entre billetes y monedas no aplica: es el mismo cajón, contado aparte.
+  const isCash = (id: string) =>
+    accounts.find((a) => a.id === id)?.type === 'CASH';
   for (const a of off) {
     const b = off.find(
       (o) =>
+        !(isCash(o.accountId) && isCash(a.accountId)) &&
         o.accountId > a.accountId &&
         (o.differenceCOP ?? 0) * (a.differenceCOP ?? 0) < 0 &&
         close(Math.abs(o.differenceCOP ?? 0), Math.abs(a.differenceCOP ?? 0)),

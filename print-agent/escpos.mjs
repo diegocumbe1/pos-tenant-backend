@@ -4,6 +4,7 @@
 
 const ESC = 0x1b;
 const GS = 0x1d;
+const FS = 0x1c;
 const LF = 0x0a;
 const CR = 0x0d;
 
@@ -20,6 +21,55 @@ const FULL_CUT_LF = Math.max(
   Math.min(10, Number(globalThis.process?.env?.FULL_CUT_LF ?? 3) || 3),
 );
 
+/**
+ * Tildes y eñes en la tabla PC850 (ESC t 2). La tabla y los bytes TIENEN que ir
+ * juntos: mandar latin1 con la impresora en PC437 era lo que sacaba símbolos raros.
+ * Se usa PC850 y no PC437 porque a PC437 le faltan Á Í Ó Ú. Si un clon ignora el
+ * cambio de tabla, las minúsculas, la ñ, É, ¿ y ¡ tienen el mismo byte en las dos.
+ */
+const PC850 = {
+  Ç: 0x80, ü: 0x81, é: 0x82, â: 0x83, ä: 0x84, à: 0x85, å: 0x86, ç: 0x87, ê: 0x88,
+  ë: 0x89, è: 0x8a, ï: 0x8b, î: 0x8c, ì: 0x8d, Ä: 0x8e, Å: 0x8f, É: 0x90, æ: 0x91,
+  Æ: 0x92, ô: 0x93, ö: 0x94, ò: 0x95, û: 0x96, ù: 0x97, ÿ: 0x98, Ö: 0x99, Ü: 0x9a,
+  á: 0xa0, í: 0xa1, ó: 0xa2, ú: 0xa3, ñ: 0xa4, Ñ: 0xa5, ª: 0xa6, º: 0xa7, '¿': 0xa8,
+  '¡': 0xad, Á: 0xb5, Â: 0xb6, À: 0xb7, ã: 0xc6, Ã: 0xc7, Ê: 0xd2, Ë: 0xd3, È: 0xd4,
+  Í: 0xd6, Î: 0xd7, Ï: 0xd8, Ì: 0xde, Ó: 0xe0, ß: 0xe1, Ô: 0xe2, Ò: 0xe3, õ: 0xe4,
+  Õ: 0xe5, Ú: 0xe9, Û: 0xea, Ù: 0xeb, ý: 0xec, Ý: 0xed, '°': 0xf8, '·': 0xfa,
+};
+
+// Escape para una impresora que ni así las imprima: PRINT_CHARSET=ascii en el .env
+// vuelve al texto sin tildes. Se lee al imprimir porque el .env se carga después
+// de importar este archivo.
+const asciiOnly = () =>
+  String(globalThis.process?.env?.PRINT_CHARSET ?? '').toLowerCase() === 'ascii';
+
+/**
+ * Deja el texto solo con caracteres imprimibles, uno por byte: así las columnas
+ * se calculan sobre lo que de verdad sale. Lo que no está en la tabla pierde la
+ * tilde; y lo que ni así se puede (emojis), sale como '?'.
+ */
+export function toPrintableText(value) {
+  const plain = asciiOnly();
+  return Array.from(
+    String(value ?? '')
+      .normalize('NFC')
+      .replace(/[\u200b-\u200d\ufe0e\ufe0f]/g, '')
+      .replace(/\s/g, ' ') // incluye el espacio duro de "p. m."
+      .replace(/[–—−]/g, '-')
+      .replace(/[‘’]/g, "'")
+      .replace(/[“”]/g, '"')
+      .replace(/•/g, '·')
+      .replace(/…/g, '...')
+      .replace(/€/g, 'EUR'),
+    (char) => {
+      if (/[\x20-\x7e]/.test(char) || (!plain && PC850[char] !== undefined)) return char;
+      if (char === '·') return '-';
+      const base = char.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      return /^[\x20-\x7e]+$/.test(base) ? base : '?';
+    },
+  ).join('');
+}
+
 class ByteBuffer {
   constructor() {
     this.chunks = [];
@@ -28,16 +78,7 @@ class ByteBuffer {
     this.chunks.push(...bytes);
   }
   text(s) {
-    // ASCII estable para clones ESC/POS: evita mojibake por codepages.
-    const safe = String(s ?? '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[·•]/g, '-')
-      .replace(/[^\x20-\x7e]/g, '?');
-    for (let i = 0; i < safe.length; i++) {
-      const code = safe.charCodeAt(i);
-      this.chunks.push(code <= 0xff ? code : 0x3f /* '?' */);
-    }
+    for (const char of toPrintableText(s)) this.chunks.push(PC850[char] ?? char.charCodeAt(0));
   }
   newline() {
     this.chunks.push(CR, LF);
@@ -58,12 +99,14 @@ function setSize(buf, size) {
   buf.push(GS, 0x21, n);
 }
 
-function rowLine(left, right, cols) {
+function rowLine(leftText, rightText, cols) {
+  const left = toPrintableText(leftText);
+  const right = toPrintableText(rightText);
   const gap = cols - left.length - right.length;
-  if (gap >= 1) return left + ' '.repeat(gap) + right;
+  if (gap >= 1) return [left + ' '.repeat(gap) + right];
   const padded =
     right.length >= cols ? right.slice(0, cols) : ' '.repeat(cols - right.length) + right;
-  return left + '\r\n' + padded;
+  return [left, padded];
 }
 
 function wrapText(text, cols) {
@@ -134,8 +177,10 @@ function appendBlock(buf, block, cols) {
       break;
     case 'row':
       setBold(buf, !!block.bold);
-      buf.text(rowLine(block.left ?? '', block.right ?? '', cols));
-      buf.newline();
+      for (const line of rowLine(block.left, block.right, cols)) {
+        buf.text(line);
+        buf.newline();
+      }
       setBold(buf, false);
       break;
     case 'qr':
@@ -189,7 +234,8 @@ export function renderToEscPos(doc, paperWidth = 80) {
   buf.push(ESC, 0x21, 0x00); // estilo normal
   buf.push(ESC, 0x32); // interlineado default
   buf.push(ESC, 0x33, 0x18); // interlineado 24 dots, común en clones
-  buf.push(ESC, 0x74, 0x00); // codepage PC437, fallback seguro para texto ASCII
+  buf.push(FS, 0x2e); // apaga el modo chino: en los clones se come las tildes de a dos bytes
+  buf.push(ESC, 0x74, 0x02); // tabla PC850, la misma de `PC850` arriba
   const blocks = doc.blocks ?? [];
   for (const block of blocks) appendBlock(buf, block, cols);
   // Avance final SOLO si el documento no terminó en corte. Alimentar tras cortar

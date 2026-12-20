@@ -3,8 +3,10 @@ import {
   closingHints,
   computeChain,
   currentBalances,
+  dailyBreakdown,
   differenceRows,
   monthlyHistory,
+  splitBase,
   type ClosingInput,
 } from './cash-closing-calc';
 import type { CashMovement } from './finance.service';
@@ -379,9 +381,27 @@ describe('collectedByMethod', () => {
     const base = { at, category: 'SALES' } as const;
     expect(
       collectedByMethod([
-        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 100, method: 'cash' },
-        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 50, method: 'CASH' },
-        { ...base, direction: 'IN', origin: 'SALES', amountCOP: 400, method: 'TRANSFER' },
+        {
+          ...base,
+          direction: 'IN',
+          origin: 'SALES',
+          amountCOP: 100,
+          method: 'cash',
+        },
+        {
+          ...base,
+          direction: 'IN',
+          origin: 'SALES',
+          amountCOP: 50,
+          method: 'CASH',
+        },
+        {
+          ...base,
+          direction: 'IN',
+          origin: 'SALES',
+          amountCOP: 400,
+          method: 'TRANSFER',
+        },
         { ...base, direction: 'IN', origin: 'SALES', amountCOP: 10 },
         { ...base, direction: 'OUT', origin: 'SALES', amountCOP: 70 },
         { ...base, direction: 'OUT', origin: 'EXPENSE', amountCOP: 30 },
@@ -390,6 +410,168 @@ describe('collectedByMethod', () => {
       { method: 'TRANSFER', amountCOP: 400, count: 1 },
       { method: 'CASH', amountCOP: 150, count: 2 },
       { method: 'UNKNOWN', amountCOP: 10, count: 1 },
+    ]);
+  });
+});
+
+describe('jornadas y hora del cierre', () => {
+  const co = (iso: string) => new Date(`${iso}:00-05:00`);
+  const saleAt = (iso: string, amountCOP: number, method = 'CASH') => ({
+    ...sale('2026-12-19', amountCOP, method),
+    at: co(iso),
+  });
+  const shift = (id: string, day: string, at: string, cash: number) => ({
+    ...closing(id, day, cash, 0),
+    closedAt: co(at),
+    kind: 'SHIFT',
+  });
+
+  it('lo vendido después de contar no descuadra ese cierre (Burgo, 19-dic)', () => {
+    const rows = [
+      saleAt('2026-12-19T11:00', 1_144_400),
+      saleAt('2026-12-19T20:00', 2_140_400),
+    ];
+    const chain = computeChain(
+      [shift('c1', '2026-12-19', '2026-12-19T15:00', 1_200_500)],
+      rows,
+      [],
+      accounts,
+    );
+    expect(chain[0].differenceCOP).toBe(56_100);
+    const now = currentBalances(chain[0], rows, [], accounts);
+    expect(now?.balances.get('cash')).toBe(1_200_500 + 2_140_400);
+  });
+
+  it('dos jornadas el mismo día: cada una con lo suyo y sin repetir gastos', () => {
+    const chain = computeChain(
+      [
+        shift('noche', '2026-12-19', '2026-12-20T01:00', 250_000),
+        shift('tarde', '2026-12-19', '2026-12-19T15:00', 90_000),
+      ],
+      [
+        saleAt('2026-12-19T12:30', 100_000),
+        expense('2026-12-19', 10_000, { moneyAccountId: 'cash' }),
+        saleAt('2026-12-19T22:00', 100_000),
+        saleAt('2026-12-20T00:30', 60_000),
+        saleAt('2026-12-20T02:00', 5_000),
+      ],
+      [],
+      accounts,
+    );
+    expect(chain.map((c) => c.id)).toEqual(['tarde', 'noche']);
+    expect(chain.map((c) => c.differenceCOP)).toEqual([0, 0]);
+    expect(chain[1].openingCOP).toBe(90_000);
+    expect(chain[1].collectedCOP).toBe(160_000);
+    // La madrugada se suma a la jornada, no abre un día nuevo.
+    expect(dailyBreakdown(chain[1].rows, chain[1].day)).toEqual([
+      {
+        day: '2026-12-19',
+        cashSalesCOP: 160_000,
+        otherSalesCOP: 0,
+        expensesCOP: 0,
+        otherNetCOP: 0,
+      },
+    ]);
+  });
+
+  it('un cierre semanal trae el detalle de cada día y suma lo mismo', () => {
+    const chain = computeChain(
+      [
+        closing('c1', '2026-12-13', 100_000, 0),
+        closing('c2', '2026-12-20', 130_000, 50_000),
+      ],
+      [
+        sale('2026-12-10', 100_000),
+        sale('2026-12-15', 40_000),
+        sale('2026-12-16', 50_000, 'TRANSFER'),
+        expense('2026-12-16', 10_000, { moneyAccountId: 'cash' }),
+      ],
+      [],
+      accounts,
+    );
+    const days = dailyBreakdown(chain[1].rows, chain[1].day);
+    expect(days.map((d) => d.day)).toEqual(['2026-12-15', '2026-12-16']);
+    const moved = days.reduce(
+      (s, d) =>
+        s + d.cashSalesCOP + d.otherSalesCOP - d.expensesCOP + d.otherNetCOP,
+      0,
+    );
+    expect(chain[1].openingCOP + moved).toBe(chain[1].expectedTotalCOP);
+    expect(chain[1].differenceCOP).toBe(0);
+  });
+});
+
+describe('base del cajón', () => {
+  const drawer = [
+    ...accounts,
+    { id: 'coins', name: 'Monedas', type: 'CASH', defaultForMethods: [] },
+  ];
+  const lines = [
+    { accountId: 'coins', countedCOP: 41_900 },
+    { accountId: 'bank', countedCOP: 653_600 },
+    { accountId: 'cash', countedCOP: 505_000 },
+  ];
+
+  it('guarda el resto del efectivo y deja las monedas en el cajón', () => {
+    expect(splitBase(lines, drawer, 200_000)).toEqual({
+      cashCOP: 546_900,
+      moves: [{ accountId: 'cash', amountCOP: 346_900 }],
+    });
+  });
+
+  it('sin base se guarda todo; con base igual a lo contado, nada', () => {
+    expect(splitBase(lines, drawer, 0).moves).toEqual([
+      { accountId: 'cash', amountCOP: 505_000 },
+      { accountId: 'coins', amountCOP: 41_900 },
+    ]);
+    expect(splitBase(lines, drawer, 546_900).moves).toEqual([]);
+  });
+
+  it('billetes y monedas descuadrados entre sí no son "cuenta equivocada"', () => {
+    const base = (id: string, day: string, cash: number, coins: number) => ({
+      id,
+      day,
+      expectedTotalCOP: 0,
+      lines: [
+        { accountId: 'cash', countedCOP: cash, expectedSnapshotCOP: null },
+        { accountId: 'coins', countedCOP: coins, expectedSnapshotCOP: null },
+      ],
+    });
+    const chain = computeChain(
+      [
+        base('c1', '2026-12-18', 100_000, 0),
+        base('c2', '2026-12-19', 80_000, 20_000),
+      ],
+      [sale('2026-12-01', 100_000)],
+      [],
+      drawer,
+    );
+    const hints = closingHints({
+      entry: chain[1],
+      accounts: drawer,
+      pendingSuggestedCOP: 0,
+      templates: [],
+      previous: [chain[0]],
+      formatCOP: cop,
+    });
+    expect(hints).toEqual([]);
+  });
+});
+
+describe('día por día con la madrugada', () => {
+  it('lo cobrado a las 12:13 a. m. es del sábado; a las 5:00, del domingo', () => {
+    const at = (iso: string, amountCOP: number): CashMovement => ({
+      ...sale('2026-12-19', amountCOP),
+      at: new Date(`${iso}:00.000-05:00`),
+    });
+    const days = dailyBreakdown([
+      at('2026-12-19T22:00', 100),
+      at('2026-12-20T00:13', 49_800),
+      at('2026-12-20T05:00', 7),
+    ]);
+    expect(days.map((d) => [d.day, d.cashSalesCOP + d.otherSalesCOP])).toEqual([
+      ['2026-12-19', 49_900],
+      ['2026-12-20', 7],
     ]);
   });
 });

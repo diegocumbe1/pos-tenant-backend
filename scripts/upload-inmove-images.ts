@@ -1,6 +1,6 @@
 import { config } from 'dotenv';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import sharp = require('sharp');
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -38,6 +38,10 @@ import type { TenantContext } from '../src/auth/types/tenant-context.interface';
  *   npx ts-node scripts/upload-inmove-images.ts --prod --branch=branch-87318d8d     # simulación prod
  *   … + --commit para guardar; + --replace para cambiar portadas/fotos ya subidas;
  *   + --only=personalizado,semi para subir solo esos archivos.
+ *
+ * RECOMENDADOS: marca con la etiqueta "Recomendado" los servicios de
+ * FEATURED (Ajustes → Sitio → Servicios destacados). Es el mismo ajuste del
+ * editor; solo se toca si la lista es distinta.
  */
 
 const PROD = process.argv.includes('--prod');
@@ -71,6 +75,21 @@ const SERVICE_COVERS: { service: string; file: string }[] = [
   { service: 'Valoraciones', file: 'servicios/valoraciones.jpg' },
 ];
 // Galería 4:5 (1080×1350), en este orden.
+// Hero (portada grande del sitio) y logo. Están en public/inmove, no en out/:
+// por eso van con ruta absoluta (resolve ignora DIR si la ruta es absoluta).
+const SRC = '/Volumes/DC_DATA/projects/video-project/public/inmove';
+// Entrenador corrigiendo una sentadilla, con el escudo de In Move en el polo
+// (h-carlos-1.png + logo compuesto). 1536×864 (16:9). Cambiar el texto
+// alternativo hace que el script reconozca la foto nueva y reemplace la anterior.
+const HERO = {
+  file: `${SRC}/fotos/h-carlos-1-logo.png`,
+  alt: 'Entrenador de In Move corrigiendo la técnica de una sentadilla',
+  key: 'hero',
+};
+// Servicios con la etiqueta "Recomendado" en el sitio, en este orden.
+const FEATURED = ['Personalizado', 'Semi personalizado'];
+const LOGO = { file: `${SRC}/logo.jpg`, alt: 'Logo In Move', key: 'logo' };
+
 const GALLERY: { file: string; alt: string }[] = [
   { file: 'galeria/equipo.jpg', alt: 'Equipo' },
   { file: 'galeria/velocidad.jpg', alt: 'Velocidad' },
@@ -95,7 +114,7 @@ const wanted = (f: string) => ONLY.size === 0 || ONLY.has(fileKey(f));
 
 type Loaded = { path: string; buffer: Buffer; width: number; height: number };
 async function load(rel: string, ratio: number, label: string): Promise<Loaded> {
-  const path = join(DIR, rel);
+  const path = resolve(DIR, rel); // una ruta absoluta en `rel` manda
   if (!existsSync(path)) throw new Error(`No existe ${path}`);
   const buffer = readFileSync(path);
   if (buffer.length > 5 * 1024 * 1024) throw new Error(`${rel} pesa más de 5 MB`);
@@ -109,7 +128,7 @@ async function load(rel: string, ratio: number, label: string): Promise<Loaded> 
 }
 const asFile = (l: Loaded) => ({
   buffer: l.buffer,
-  mimetype: 'image/jpeg',
+  mimetype: l.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg',
   size: l.buffer.length,
   originalname: l.path.split('/').pop(),
 });
@@ -222,25 +241,85 @@ async function main() {
       console.log(`  SUBIR       ${g.alt} ← ${g.file}${current ? ' (reemplaza)' : ''}`);
     }
 
+    // ── Hero y logo ──
+    const heroSection = await prisma.publicSiteSection.findFirst({
+      where: { siteId: site.id, type: 'hero' },
+      select: { id: true, assetIds: true },
+    });
+    const currentHero = heroSection?.assetIds[0]
+      ? await prisma.publicSiteAsset.findUnique({ where: { id: heroSection.assetIds[0] }, select: { alt: true } })
+      : null;
+    const siteTheme = await prisma.publicSite.findUnique({ where: { id: site.id }, select: { themeLogoUrl: true } });
+    console.log('\nHero y logo:');
+    let heroJob: Loaded | null = null;
+    if (!heroSection) console.log('  FALTA       el sitio no tiene sección hero');
+    else if (!wanted(HERO.key)) console.log('  igual       hero (no pedido con --only)');
+    else if (currentHero?.alt === HERO.alt && !REPLACE) console.log('  igual       hero: ya es la foto del entrenador');
+    else {
+      heroJob = await load(HERO.file, 16 / 9, '16:9');
+      // La app exige mínimo 1200×600 para el hero; si la foto es más chica se
+      // escala a 1440 de ancho (lanczos).
+      if (heroJob.width < 1200) {
+        const buffer = await sharp(heroJob.buffer).resize({ width: 1440, kernel: 'lanczos3' }).png().toBuffer();
+        heroJob = { ...heroJob, buffer, width: 1440, height: Math.round((heroJob.height * 1440) / heroJob.width) };
+        console.log(`  (hero escalado a ${heroJob.width}×${heroJob.height} para cumplir el mínimo de 1200×600)`);
+      }
+      console.log(`  SUBIR       hero ← ${HERO.file.split('/').slice(-2).join('/')}${currentHero ? ` (reemplaza "${currentHero.alt}", que queda guardada)` : ''}`);
+    }
+    let logoJob: Loaded | null = null;
+    if (!wanted(LOGO.key)) console.log('  igual       logo (no pedido con --only)');
+    else if (siteTheme?.themeLogoUrl && !REPLACE) console.log('  igual       logo: el sitio ya tiene logo (--replace para cambiarlo)');
+    else {
+      logoJob = await load(LOGO.file, 1, '1:1');
+      console.log(`  SUBIR       logo ← ${LOGO.file.split('/').slice(-1)[0]}`);
+    }
+
+    // ── Recomendados ──
+    const servicesSection = await prisma.publicSiteSection.findFirst({
+      where: { siteId: site.id, type: 'services' },
+      select: { id: true, settings: true },
+    });
+    const sectionSettings = (servicesSection?.settings ?? {}) as Record<string, unknown>;
+    const featuredNow = Array.isArray(sectionSettings.featuredServiceIds)
+      ? (sectionSettings.featuredServiceIds as unknown[]).filter((id): id is string => typeof id === 'string')
+      : [];
+    const featuredIds: string[] = [];
+    console.log('\nRecomendados:');
+    for (const name of FEATURED) {
+      const svc = services.find((s) => norm(s.name) === norm(name));
+      if (svc) featuredIds.push(svc.id);
+      else console.log(`  FALTA       servicio "${name}" no existe en esta sede`);
+    }
+    const featuredChange =
+      !!servicesSection && featuredIds.length > 0 && JSON.stringify(featuredIds) !== JSON.stringify(featuredNow);
+    if (!servicesSection) console.log('  FALTA       el sitio no tiene sección de servicios');
+    else if (!featuredChange) console.log(`  igual       ${FEATURED.join(', ')}`);
+    else {
+      const names = (ids: string[]) => ids.map((id) => services.find((s) => s.id === id)?.name ?? id).join(', ') || 'ninguno (el primero por defecto)';
+      console.log(`  CAMBIAR     ${names(featuredNow)} → ${names(featuredIds)}`);
+    }
+
     const before = await siteService.getAdminSite(ctx);
     const pendingBefore = before.hasUnpublishedChanges;
     console.log(
       `\nSitio: ${site.status}${pendingBefore ? ' · ⚠ YA tenía cambios sin publicar: se dejará en borrador' : ' · se publicará al terminar'}`,
     );
     if (legacyAlt.length) console.log(`Pies de foto a corregir (quitar "In Move · "): ${legacyAlt.length}`);
-    console.log(`Total: ${coverJobs.length} portadas, ${galleryJobs.length} fotos de galería.`);
+    console.log(`Total: ${coverJobs.length} portadas, ${galleryJobs.length} fotos de galería${heroJob ? ', hero' : ''}${logoJob ? ', logo' : ''}${featuredChange ? ', recomendados' : ''}.`);
 
     if (!COMMIT) {
       console.log('\nSIMULACIÓN: no se subió ni se escribió nada. Repite con --commit.');
       return;
     }
-    if (!PROD && !ALLOW_PROD_STORAGE) {
+    const uploads = coverJobs.length + galleryJobs.length + (heroJob ? 1 : 0) + (logoJob ? 1 : 0);
+    // Solo exige el permiso de Storage si de verdad va a subir archivos.
+    if (uploads > 0 && !PROD && !ALLOW_PROD_STORAGE) {
       throw new Error(
         'En local los archivos irían al Storage de PRODUCCIÓN (.env.local no define SUPABASE_*). ' +
           'Agrega --allow-prod-storage si es lo que quieres.',
       );
     }
-    if (coverJobs.length + galleryJobs.length + legacyAlt.length === 0) {
+    if (uploads + legacyAlt.length === 0 && !featuredChange) {
       console.log('\nNada que subir.');
       return;
     }
@@ -269,6 +348,34 @@ async function main() {
 
     for (const fix of legacyAlt) {
       await siteService.updateAsset(ctx, fix.id, { alt: fix.alt } as never);
+    }
+
+    if (heroJob && heroSection) {
+      const { asset } = await siteService.uploadAsset(
+        ctx,
+        { kind: 'hero', alt: HERO.alt, fit: 'cover', focalPoint: 'center' },
+        asFile(heroJob),
+      );
+      // La foto anterior no se borra: queda guardada en Recursos del sitio.
+      await prisma.publicSiteSection.update({ where: { id: heroSection.id }, data: { assetIds: [asset.id] } });
+      console.log('  ✓ hero');
+    }
+    if (logoJob) {
+      const { asset } = await siteService.uploadAsset(
+        ctx,
+        { kind: 'logo', alt: LOGO.alt, fit: 'contain', focalPoint: 'center' },
+        asFile(logoJob),
+      );
+      await siteService.updateSite(ctx, { theme: { logoUrl: asset.url } } as never);
+      console.log('  ✓ logo');
+    }
+
+    if (featuredChange && servicesSection) {
+      await prisma.publicSiteSection.update({
+        where: { id: servicesSection.id },
+        data: { settings: { ...sectionSettings, featuredServiceIds: featuredIds } as never },
+      });
+      console.log('  ✓ recomendados');
     }
 
     // Orden: las del script en el orden de GALLERY, después las que ya estaban.

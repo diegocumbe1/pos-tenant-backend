@@ -8,7 +8,14 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
-import { dayStartCO, dayEndCO } from '../../../common/date.util';
+import { dayEndCO } from '../../../common/date.util';
+import {
+  businessDayEnd,
+  businessDayOf,
+  businessDayStart,
+} from '../../../finance/closing-window';
+import { withCurrentNames } from './current-names';
+import { paymentNoteOf } from './payment-notes';
 import { buildAttention } from './service-attention';
 import { buildWaiterRanking } from './waiter-ranking';
 import { OrderEventsService } from '../order-events/order-events.service';
@@ -29,7 +36,6 @@ const SALE_INCLUDE = {
 
 type SaleOrder = Prisma.OrderGetPayload<{ include: typeof SALE_INCLUDE }>;
 
-const BUSINESS_TZ = 'America/Bogota';
 
 @Injectable()
 export class SalesService {
@@ -44,9 +50,17 @@ export class SalesService {
       include: SALE_INCLUDE,
       orderBy: { closedAt: 'desc' },
     });
-    const sessionByOrder = await this.cashSessionByOrder(orders.map((o) => o.id));
+    const [sessionByOrder, names] = await Promise.all([
+      this.cashSessionByOrder(orders.map((o) => o.id)),
+      this.currentNames(orders.flatMap((o) => o.events)),
+    ]);
     return {
-      sales: orders.map((o) => this.toSaleRecord(o, sessionByOrder.get(o.id))),
+      sales: orders.map((o) =>
+        this.toSaleRecord(
+          { ...o, events: withCurrentNames(o.events, names) },
+          sessionByOrder.get(o.id),
+        ),
+      ),
     };
   }
 
@@ -86,13 +100,64 @@ export class SalesService {
         },
       },
     });
+    const names = await this.currentNames(orders.flatMap((o) => o.events));
     // Atender un servicio cuenta como mesa atendida, pero no como venta.
     return buildWaiterRanking(
       orders.map((o) => ({
         ...o,
+        events: withCurrentNames(o.events, names),
         totalCOP: (o.totalCOP ?? 0) - serviceTotalCOP(o.paymentSplits),
       })),
     );
+  }
+
+  /**
+   * Notas que se escribieron al cobrar, para revisarlas en el cierre de caja.
+   * `after` no se incluye (es el cierre anterior); `until` sí. Día o instante.
+   */
+  async paymentNotes(ctx: TenantContext, after?: string, until?: string) {
+    const events = await this.prisma.orderEvent.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        type: 'PAYMENT_REGISTERED',
+        note: { not: null },
+        order: { branchId: ctx.branchId, status: { in: ['OPEN', 'CLOSED'] } },
+        at: {
+          ...(after ? { gt: dayEndCO(after) } : {}),
+          ...(until ? { lte: dayEndCO(until) } : {}),
+        },
+      },
+      orderBy: { at: 'desc' },
+      take: 200,
+      select: {
+        id: true, at: true, note: true, metadata: true,
+        actorId: true, actorName: true,
+        order: { select: { id: true, table: { select: { code: true } } } },
+      },
+    });
+    const names = await this.currentNames(events);
+    return {
+      notes: withCurrentNames(events, names).flatMap((e) => {
+        const note = paymentNoteOf(e);
+        if (!note) return [];
+        const meta = (e.metadata ?? {}) as {
+          totalCOP?: number;
+          contributions?: { method: string }[];
+        };
+        return [
+          {
+            id: e.id,
+            orderId: e.order.id,
+            tableCode: e.order.table?.code ?? null,
+            at: e.at.toISOString(),
+            note,
+            totalCOP: meta.totalCOP ?? 0,
+            methods: (meta.contributions ?? []).map((c) => c.method),
+            by: e.actorName ?? null,
+          },
+        ];
+      }),
+    };
   }
 
   async daily(ctx: TenantContext, from?: string, to?: string) {
@@ -175,7 +240,11 @@ export class SalesService {
       orderBy: { createdAt: 'desc' },
     });
 
-    const record = this.toSaleRecord(order, sessionByOrder.get(order.id));
+    const names = await this.currentNames(order.events);
+    const record = this.toSaleRecord(
+      { ...order, events: withCurrentNames(order.events, names) },
+      sessionByOrder.get(order.id),
+    );
     return {
       ...record,
       receiptDocument: receipt?.payload ?? null,
@@ -212,6 +281,18 @@ export class SalesService {
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
+  private async currentNames(events: { actorId: string | null }[]) {
+    const ids = [
+      ...new Set(events.flatMap((e) => (e.actorId ? [e.actorId] : []))),
+    ];
+    if (ids.length === 0) return new Map<string, string>();
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true },
+    });
+    return new Map(users.map((u) => [u.id, u.name]));
+  }
+
   private rangeWhere(
     ctx: TenantContext,
     from?: string,
@@ -226,8 +307,8 @@ export class SalesService {
       ...(from || to
         ? {
             closedAt: {
-              ...(from ? { gte: dayStartCO(from) } : {}),
-              ...(to ? { lte: dayEndCO(to) } : {}),
+              ...(from ? { gte: businessDayStart(from) } : {}),
+              ...(to ? { lte: businessDayEnd(to) } : {}),
             },
           }
         : {}),
@@ -340,7 +421,7 @@ export class SalesService {
   }
 
   private businessDay(date: Date) {
-    // YYYY-MM-DD en zona horaria operativa.
-    return date.toLocaleDateString('en-CA', { timeZone: BUSINESS_TZ });
+    // La madrugada es de la noche anterior: mismo día que usa el cierre de caja.
+    return businessDayOf(date);
   }
 }

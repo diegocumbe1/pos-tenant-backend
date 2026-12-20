@@ -28,6 +28,7 @@ import {
   TermDiscountHistoryQueryDto,
   CreatePlatformExpenseDto,
   BackfillRecurringExpenseDto,
+  CorrectPaymentDto,
   CreatePaymentDto,
   UpdatePaymentTraceDto,
   CreateRecurringExpenseDto,
@@ -50,9 +51,11 @@ import {
   UpsertPlatformFinanceGoalDto,
   SetAlexaPhraseDto,
   UpsertAlexaSkillDto,
+  VoidPaymentDto,
 } from './dto/platform.dto';
 import { PlatformAdminGuard } from './guards/platform-admin.guard';
 import { AlexaSkillsService } from '../integrations/alexa/alexa-skills.service';
+import { PaymentCorrectionsService } from './payment-corrections';
 import { PlatformService } from './platform.service';
 import { PlanPricingService } from './pricing/plan-pricing.service';
 
@@ -70,6 +73,7 @@ export class PlatformController {
     private readonly platform: PlatformService,
     private readonly alexaSkills: AlexaSkillsService,
     private readonly pricing: PlanPricingService,
+    private readonly corrections: PaymentCorrectionsService,
   ) {}
 
   // ─── Configuracion comercial global ──────────────────────────────────────────
@@ -606,8 +610,14 @@ export class PlatformController {
 
   @Get('tenants/:id/payments')
   @ApiOperation({ summary: 'Payment history of a tenant' })
-  listPayments(@Param('id') id: string) {
-    return this.platform.listPayments(id);
+  async listPayments(@Param('id') id: string) {
+    const [{ payments }, charges] = await Promise.all([
+      this.platform.listPayments(id),
+      this.corrections.chargesByPayment(id),
+    ]);
+    return {
+      payments: payments.map((p) => ({ ...p, charge: charges.get(p.id) })),
+    };
   }
 
   @Post('tenants/:id/payments')
@@ -647,6 +657,34 @@ export class PlatformController {
     @PlatformActor() actor: AuthenticatedUser,
   ) {
     return this.platform.updatePaymentTrace(id, paymentId, dto, actor.id);
+  }
+
+  @Patch('tenants/:id/payments/:paymentId')
+  @ApiOperation({
+    summary: 'Corrige un pago ya registrado (fechas, monto, método…)',
+  })
+  correctPayment(
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() dto: CorrectPaymentDto,
+    @PlatformActor() actor: AuthenticatedUser,
+  ) {
+    return this.corrections.correct(id, paymentId, dto, actor.id);
+  }
+
+  @Post('tenants/:id/payments/:paymentId/void')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Anula un pago mal registrado: deja de sumar y devuelve la vigencia. Queda en auditoría',
+  })
+  voidPayment(
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() dto: VoidPaymentDto,
+    @PlatformActor() actor: AuthenticatedUser,
+  ) {
+    return this.corrections.void(id, paymentId, dto, actor.id);
   }
 
   // ─── Contactos de cobro ─────────────────────────────────────────────────────────

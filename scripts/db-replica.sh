@@ -90,7 +90,11 @@ echo "→ Volcando producción (solo lectura)…"
 # borra al terminar. El nombre fijo evita que Docker Desktop lo muestre con un
 # nombre aleatorio que parece otra base corriendo.
 docker rm -f lynko-pg-dump >/dev/null 2>&1 || true
-docker run --rm --name lynko-pg-dump -e PGURL="${DIRECT_URL}" "${PG_IMAGE}" \
+# `single-request`: el DNS de Docker Desktop reenvía al resolver del Mac (aquí un
+# DNS local en 127.0.0.1) y este no contesta cuando glibc manda las consultas A y
+# AAAA a la vez por el mismo socket. getaddrinfo (lo que usa libpq) se queda 10s
+# esperando y pg_dump falla con "Temporary failure in name resolution".
+docker run --rm --name lynko-pg-dump --dns-option single-request -e PGURL="${DIRECT_URL}" "${PG_IMAGE}" \
   pg_dump "${PGURL:-$DIRECT_URL}" \
     --no-owner \
     --no-privileges \

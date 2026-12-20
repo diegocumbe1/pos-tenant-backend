@@ -3,7 +3,7 @@ import { isServiceSplit, serviceTotalCOP } from './service-payment';
 
 const owner = { tenantId: 't1', branchId: 'b1', userId: 'u1', roleCode: 'OWNER' };
 
-function build() {
+function build(alreadyPaid = 0) {
   const tx = {
     paymentSplit: { create: jest.fn().mockResolvedValue({}) },
     restaurantTable: { update: jest.fn().mockResolvedValue({}) },
@@ -11,8 +11,15 @@ function build() {
   const prisma = {
     order: {
       findFirst: jest.fn().mockResolvedValue({
-        id: 'o1', status: 'OPEN', tableId: 'tbl1', items: [],
+        id: 'o1', status: 'OPEN', tableId: 'tbl1', items: [
+          { productId: 'p1', qty: 1, priceCOP: 20000, unitCostCOP: null },
+        ],
       }),
+    },
+    paymentSplit: {
+      aggregate: jest
+        .fn()
+        .mockResolvedValue({ _sum: { totalCOP: alreadyPaid || null } }),
     },
     $transaction: jest.fn((fn: any) => fn(tx)),
   };
@@ -65,6 +72,18 @@ describe('pago marcado como servicio', () => {
     expect(tx.paymentSplit.create).toHaveBeenCalled();
   });
 
+  it('la nota del cobro queda en la bitácora; vacía, no deja nada', async () => {
+    const { service, events } = build();
+    const cash = dto([{ method: 'cash', amount: 20000 }]);
+    await service.requestPayment(owner as any, 'o1', { ...cash, note: ' Vuelto por Nequi ' });
+    await service.requestPayment(owner as any, 'o1', { ...cash, note: '  ' });
+    expect(events.record.mock.calls[1][0]).toMatchObject({
+      note: 'Vuelto por Nequi',
+      metadata: { paymentNote: 'Vuelto por Nequi' },
+    });
+    expect(events.record.mock.calls[3][0].note).toBeUndefined();
+  });
+
   it('no se mezcla con plata en el mismo pago', async () => {
     const { service } = build();
     await expect(
@@ -77,6 +96,18 @@ describe('pago marcado como servicio', () => {
         ]),
       ),
     ).rejects.toThrow('no se mezcla');
+  });
+
+  it('rechaza cobrar más de lo que falta, sin registrar nada', async () => {
+    const { service, tx } = build(5000);
+    await expect(
+      service.requestPayment(
+        owner as any,
+        'o1',
+        dto([{ method: 'cash', amount: 20000 }]),
+      ),
+    ).rejects.toThrow('mayor que lo que falta por pagar ($15.000)');
+    expect(tx.paymentSplit.create).not.toHaveBeenCalled();
   });
 
   it('separa lo servido de lo cobrado', () => {

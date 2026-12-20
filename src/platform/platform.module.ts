@@ -17,6 +17,7 @@ import {
   PaymentReceiptsService,
   PublicPaymentReceiptsController,
 } from './payment-receipts';
+import { PaymentCorrectionsService } from './payment-corrections';
 import { PublicPricingController } from './pricing/public-pricing.controller';
 import { SupportCasesController } from './support-cases/support-cases.controller';
 import { SupportCasesService } from './support-cases/support-cases.service';
@@ -43,6 +44,7 @@ import { SupportCasesService } from './support-cases/support-cases.service';
     TenantMembershipsService,
     BillingGroupsService,
     PaymentReceiptsService,
+    PaymentCorrectionsService,
     SupportCasesService,
   ],
   exports: [

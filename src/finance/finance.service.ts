@@ -19,6 +19,12 @@ import {
   differenceRows,
   type ClosingInput,
 } from './cash-closing-calc';
+import {
+  closingInstant,
+  editedInstant,
+  closingsOfDay,
+  movementInstant,
+} from './closing-window';
 import { accumulateBuckets } from './expense-buckets';
 import { ExpenseRow, toExpenseDto } from './expense-dto';
 import { resolveNature } from './expense-nature';
@@ -1210,7 +1216,14 @@ export class FinanceService {
     const closings = await this.closingInputs(ctx);
     if (!closings.length) return rows;
 
-    const lastEnd = dayEndCO(closings[closings.length - 1].day);
+    // Un cierre de la madrugada corta después del final de su día.
+    const lastEnd = new Date(
+      Math.max(
+        ...closings.map((c) =>
+          Math.max(dayEndCO(c.day).getTime(), c.closedAt?.getTime() ?? 0),
+        ),
+      ),
+    );
     // Para los cierres hace falta todo desde el principio; si esta consulta ya
     // lo trajo, no se repite.
     const history =
@@ -1244,6 +1257,8 @@ export class FinanceService {
     return closings.map((c) => ({
       id: c.id,
       day: c.day,
+      closedAt: closingInstant(c),
+      kind: c.kind,
       expectedTotalCOP: c.expectedTotalCOP,
       lines: c.lines.map((l) => ({
         accountId: l.accountId,
@@ -1981,6 +1996,7 @@ export class FinanceService {
     dto: CreateExpenseDto,
     origin?: CaptureOrigin,
   ) {
+    const day = new Date(dto.incurredAt);
     const expense = await this.prisma.expense.create({
       data: {
         capturedVia: origin?.channel,
@@ -1990,7 +2006,11 @@ export class FinanceService {
         category: dto.category,
         concept: dto.concept,
         amountCOP: dto.amountCOP,
-        incurredAt: new Date(dto.incurredAt),
+        incurredAt: movementInstant(day, {
+          closings: await closingsOfDay(this.prisma, ctx, day),
+          beforeClosing: dto.beforeClosing,
+          now: new Date(),
+        }),
         frequency: dto.frequency ?? ExpenseFrequency.ONE_TIME,
         isRecurring: dto.isRecurring ?? false,
         dueDate: dto.dueDate ? new Date(dto.dueDate) : null,
@@ -2005,14 +2025,26 @@ export class FinanceService {
 
   async updateExpense(ctx: TenantContext, id: string, dto: UpdateExpenseDto) {
     await this.assertExpense(ctx, id);
+    let incurredAt: Date | undefined;
+    if (dto.incurredAt !== undefined) {
+      const day = new Date(dto.incurredAt);
+      const current = await this.prisma.expense.findUniqueOrThrow({
+        where: { id },
+        select: { incurredAt: true },
+      });
+      incurredAt = editedInstant(day, current.incurredAt, {
+        closings: await closingsOfDay(this.prisma, ctx, day),
+        beforeClosing: dto.beforeClosing,
+        now: new Date(),
+      });
+    }
     const expense = await this.prisma.expense.update({
       where: { id },
       data: {
         category: dto.category,
         concept: dto.concept,
         amountCOP: dto.amountCOP,
-        incurredAt:
-          dto.incurredAt !== undefined ? new Date(dto.incurredAt) : undefined,
+        incurredAt,
         frequency: dto.frequency,
         isRecurring: dto.isRecurring,
         dueDate:

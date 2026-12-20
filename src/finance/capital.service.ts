@@ -12,6 +12,12 @@ import {
   dayEndCO,
   dayStartCO,
 } from '../common/date.util';
+import {
+  closingsOfDay,
+  editedInstant,
+  movementInstant,
+  noonCO,
+} from './closing-window';
 import { FinanceService } from './finance.service';
 import { runCascade } from './capital-cascade';
 import { resolveNature } from './expense-nature';
@@ -48,11 +54,6 @@ const WITH_ALLOCATIONS = {
 type MovementWithAllocations = Prisma.CapitalMovementGetPayload<{
   include: typeof WITH_ALLOCATIONS;
 }>;
-
-/** Mediodía Colombia: la fecha del movimiento nunca salta de día. */
-function noonCO(day: string): Date {
-  return new Date(dayStartCO(day).getTime() + 12 * 60 * 60 * 1000);
-}
 
 /** Cuánto pesa al mes un gasto recurrente (para la reserva de operación). */
 function monthlyEquivalent(amount: number, frequency: string): number {
@@ -232,6 +233,12 @@ export class CapitalService {
       dto.counterpartyName,
     );
     await this.assertAccount(ctx, dto.moneyAccountId);
+    const day = noonCO(dto.occurredOn);
+    const occurredAt = movementInstant(day, {
+      closings: await closingsOfDay(this.prisma, ctx, day),
+      beforeClosing: dto.beforeClosing,
+      now: new Date(),
+    });
     const movement = await this.prisma.$transaction(async (tx) => {
       const created = await tx.capitalMovement.create({
         data: {
@@ -241,7 +248,7 @@ export class CapitalService {
           ...this.data(dto.kind, dto),
           kind: dto.kind,
           amountCOP: dto.amountCOP,
-          occurredAt: noonCO(dto.occurredOn),
+          occurredAt,
           source: dto.source ?? 'MANUAL',
         },
       });
@@ -280,6 +287,14 @@ export class CapitalService {
       id,
     );
     await this.assertAccount(ctx, dto.moneyAccountId);
+    const day = dto.occurredOn ? noonCO(dto.occurredOn) : undefined;
+    const occurredAt = day
+      ? editedInstant(day, current.occurredAt, {
+          closings: await closingsOfDay(this.prisma, ctx, day),
+          beforeClosing: dto.beforeClosing,
+          now: new Date(),
+        })
+      : undefined;
     const movement = await this.prisma.$transaction(async (tx) => {
       await tx.capitalMovement.update({
         where: { id },
@@ -287,7 +302,7 @@ export class CapitalService {
           ...this.data(kind, dto),
           kind,
           amountCOP: dto.amountCOP,
-          occurredAt: dto.occurredOn ? noonCO(dto.occurredOn) : undefined,
+          occurredAt,
         },
       });
       // Cambiar a un tipo que no se vincula (un retiro) borra los vínculos.
