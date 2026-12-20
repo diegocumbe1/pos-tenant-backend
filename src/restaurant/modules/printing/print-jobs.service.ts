@@ -267,14 +267,26 @@ export class PrintJobsService {
   // `meta.orderId` guardado dentro del PrintDocument (payload JSON). Se llama al
   // cerrar/anular la orden para que el agente Lynko no imprima comandas/facturas
   // colgadas de una orden ya finalizada — que quede en cola solo lo real.
+  //
+  // Si la orden se COBRÓ, los recibos no se tocan: el recibo se encola en el mismo
+  // instante del cobro y el POS pide esta limpieza al cerrar, así que cancelarlo
+  // aquí lo borraba antes de que la impresora alcanzara a tomarlo (salía a veces).
   async cancelByOrder(ctx: TenantContext, orderId: string, reason?: string) {
     if (!orderId?.trim()) return { cancelled: 0 };
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId: ctx.tenantId },
+      select: { status: true },
+    });
+    const keepReceipts = order?.status === 'CLOSED';
     const result = await this.prisma.printJob.updateMany({
       where: {
         tenantId: ctx.tenantId,
         branchId: ctx.branchId,
         status: PrintJobStatus.QUEUED,
         payload: { path: ['meta', 'orderId'], equals: orderId },
+        ...(keepReceipts
+          ? { documentType: { not: PrintDocumentType.RECEIPT } }
+          : {}),
       },
       data: {
         status: PrintJobStatus.FAILED,

@@ -1235,7 +1235,8 @@ export class OrdersService {
       cashSessionId = null;
     }
 
-    // 2) Recibo compartible + PrintJob RECEIPT.
+    // 2) Recibo compartible. NO se encola para imprimir: el POS ya manda el recibo
+    // de cada pago al cobrar, y este segundo (con otro id) saldría repetido.
     let receiptUrl: string | null = null;
     try {
       const fullOrder = await this.prisma.order.findUnique({
@@ -1251,12 +1252,6 @@ export class OrdersService {
       if (fullOrder) {
         const receipt = await this.receipts.createForOrder(fullOrder);
         receiptUrl = receipt.url;
-        await this.printJobs.enqueue({
-          tenantId: ctx.tenantId,
-          branchId: ctx.branchId,
-          createdByUserId: ctx.userId,
-          document: receipt.document,
-        });
       }
     } catch {
       // El front puede recuperar el recibo vía /sales/:id o /receipts/share.
@@ -1301,12 +1296,16 @@ export class OrdersService {
     const voidType = dto.voidType ?? 'other';
     let restoredStockMovements = 0;
     await this.prisma.$transaction(async (tx) => {
-      restoredStockMovements = await this.restoreConsumedStock(
-        tx,
-        ctx,
-        id,
-        dto.byUserName ?? ctx.name,
-      );
+      // Mesa sin productos: lo que alcanzó a ir a cocina ya se anuló uno por uno y
+      // ahí se decidió si el insumo volvía. Devolverlo otra vez inflaría el stock.
+      if (order.items.length > 0) {
+        restoredStockMovements = await this.restoreConsumedStock(
+          tx,
+          ctx,
+          id,
+          dto.byUserName ?? ctx.name,
+        );
+      }
 
       await tx.order.update({
         where: { id },
