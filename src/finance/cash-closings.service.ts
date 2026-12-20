@@ -658,6 +658,18 @@ export class CashClosingsService {
         `La base no puede ser mayor que el efectivo contado (${formatCOP(cashCOP)})`,
       );
     }
+    const kept = dto.lines.filter((l) => l.keepCOP !== undefined);
+    if (kept.some((l) => l.keepCOP! > Math.max(0, l.countedCOP))) {
+      throw new BadRequestException(
+        'No puedes dejar de base más de lo que contaste',
+      );
+    }
+    if (
+      kept.length > 0 &&
+      kept.reduce((s, l) => s + l.keepCOP!, 0) !== dto.baseCOP
+    ) {
+      throw new BadRequestException('La base no suma lo que dejas en el cajón');
+    }
     if (dto.storeAccountId) {
       const target = accounts.find((a) => a.id === dto.storeAccountId);
       if (!target?.isActive) {

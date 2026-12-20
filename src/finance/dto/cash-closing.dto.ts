@@ -78,6 +78,12 @@ export class ClosingLineDto {
   /** Lo que hay de verdad. Un sobregiro se escribe en negativo. */
   @IsInt()
   countedCOP!: number;
+
+  /** De eso, cuánto queda de base. Sin decirlo, se guardan primero los billetes. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  keepCOP?: number;
 }
 
 export class ClosingPreviewDto {

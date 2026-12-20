@@ -240,7 +240,7 @@ export function differenceRows(chain: ChainEntry[], at: (day: string) => Date) {
  * ventas en efectivo: así en el cajón quedan las monedas, que sirven de vueltas.
  */
 export function splitBase(
-  lines: Array<{ accountId: string; countedCOP: number }>,
+  lines: Array<{ accountId: string; countedCOP: number; keepCOP?: number }>,
   accounts: ClosingAccount[],
   baseCOP: number,
 ): {
@@ -259,6 +259,18 @@ export function splitBase(
         Number(a.account!.defaultForMethods.includes('CASH')),
     );
   const cashCOP = cash.reduce((s, l) => s + l.countedCOP, 0);
+  // Dijo cuánto deja en billetes y cuánto en monedas: se respeta tal cual.
+  if (cash.length > 0 && cash.every((l) => l.keepCOP !== undefined)) {
+    return {
+      cashCOP,
+      moves: cash
+        .map((l) => ({
+          accountId: l.accountId,
+          amountCOP: l.countedCOP - l.keepCOP!,
+        }))
+        .filter((m) => m.amountCOP > 0),
+    };
+  }
   let rest = Math.max(0, cashCOP - baseCOP);
   const moves: Array<{ accountId: string; amountCOP: number }> = [];
   for (const line of cash) {

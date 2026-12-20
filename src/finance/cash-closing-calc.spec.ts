@@ -527,6 +527,15 @@ describe('base del cajón', () => {
     expect(splitBase(lines, drawer, 546_900).moves).toEqual([]);
   });
 
+  it('deja los billetes y las monedas que se escribieron', () => {
+    const keep: Record<string, number> = { coins: 32_000, cash: 200_000 };
+    const kept = lines.map((l) => ({ ...l, keepCOP: keep[l.accountId] }));
+    expect(splitBase(kept, drawer, 232_000).moves).toEqual([
+      { accountId: 'cash', amountCOP: 305_000 },
+      { accountId: 'coins', amountCOP: 9_900 },
+    ]);
+  });
+
   it('billetes y monedas descuadrados entre sí no son "cuenta equivocada"', () => {
     const base = (id: string, day: string, cash: number, coins: number) => ({
       id,
