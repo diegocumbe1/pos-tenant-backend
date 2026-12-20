@@ -318,9 +318,9 @@ export function dailyBreakdown(
   for (const row of rows) {
     if (row.origin === 'RECONCILIATION') continue;
     // Una cuenta cobrada a las 12:13 a. m. es de lo vendido esa noche.
-    const own = isDateOnly(row.at)
-      ? calendarDayCO(row.at)
-      : businessDayOf(row.at);
+    const own =
+      row.businessDay ??
+      (isDateOnly(row.at) ? calendarDayCO(row.at) : businessDayOf(row.at));
     const day = closingDay && own > closingDay ? closingDay : own;
     const item = days.get(day) ?? {
       day,

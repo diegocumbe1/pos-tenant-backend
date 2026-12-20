@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -19,6 +20,7 @@ import { CurrentTenant } from '../../../auth/decorators/current-tenant.decorator
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { SalesService } from './sales.service';
 import { CreateClaimDto } from './dto/create-claim.dto';
+import { MoveSaleDayDto } from './dto/move-sale-day.dto';
 
 @ApiTags('Sales')
 @ApiBearerAuth()
@@ -85,6 +87,17 @@ export class SalesController {
   @RequirePermissions('restaurant:sales:read')
   findOne(@CurrentTenant() ctx: TenantContext, @Param('id') id: string) {
     return this.salesService.findOne(ctx, id);
+  }
+
+  /** Contar la venta en otro día. Solo el dueño (el servicio lo valida). */
+  @Patch(':id/day')
+  @RequirePermissions('restaurant:sales:read')
+  moveDay(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: MoveSaleDayDto,
+  ) {
+    return this.salesService.moveDay(ctx, id, dto.day);
   }
 }
 

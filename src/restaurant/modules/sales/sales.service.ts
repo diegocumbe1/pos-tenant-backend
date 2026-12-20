@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   CashMovementType,
   ClaimSeverity,
@@ -11,7 +11,6 @@ import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { dayEndCO } from '../../../common/date.util';
 import {
   businessDayEnd,
-  businessDayOf,
   businessDayStart,
 } from '../../../finance/closing-window';
 import { withCurrentNames } from './current-names';
@@ -20,6 +19,7 @@ import { buildAttention } from './service-attention';
 import { buildWaiterRanking } from './waiter-ranking';
 import { OrderEventsService } from '../order-events/order-events.service';
 import { isServiceSplit, serviceTotalCOP } from '../orders/service-payment';
+import { moveDayError, saleDayOf } from './sale-day';
 import { computeTimings } from './sales-timings';
 import { CreateClaimDto } from './dto/create-claim.dto';
 
@@ -180,7 +180,7 @@ export class SalesService {
     >();
 
     for (const o of orders) {
-      const day = this.businessDay(o.closedAt!);
+      const day = saleDayOf({ closedAt: o.closedAt!, businessDay: o.businessDay });
       const entry =
         byDay.get(day) ??
         {
@@ -251,6 +251,58 @@ export class SalesService {
     };
   }
 
+  /**
+   * Cuenta una venta en otro día: la mesa del sábado que se cobró el domingo.
+   * Cambia dónde aparece en Ventas y en el día por día de Caja. La hora del cobro
+   * no se toca, así que ningún cierre de caja se descuadra.
+   */
+  async moveDay(ctx: TenantContext, id: string, day: string) {
+    if (!ctx.isRoot && ctx.roleCode !== 'OWNER') {
+      throw new ForbiddenException('Solo el dueño puede mover una venta de día.');
+    }
+    const order = await this.prisma.order.findFirst({
+      where: {
+        id,
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        status: 'CLOSED',
+        closedAt: { not: null },
+      },
+      select: { closedAt: true, businessDay: true },
+    });
+    if (!order?.closedAt) {
+      throw new NotFoundException('Esa venta no existe o fue anulada.');
+    }
+    const error = moveDayError(order.closedAt, day);
+    if (error) throw new BadRequestException(error);
+
+    const from = saleDayOf({
+      closedAt: order.closedAt,
+      businessDay: order.businessDay,
+    });
+    if (from !== day) {
+      const own = saleDayOf({ closedAt: order.closedAt });
+      await this.prisma.$transaction(async (tx) => {
+        await tx.order.update({
+          where: { id },
+          data: { businessDay: day === own ? null : day },
+        });
+        await this.orderEvents.record(
+          {
+            tenantId: ctx.tenantId,
+            orderId: id,
+            actor: ctx,
+            type: 'DAY_MOVED',
+            note: `del ${from} al ${day}`,
+            metadata: { from, to: day },
+          },
+          tx,
+        );
+      });
+    }
+    return this.findOne(ctx, id);
+  }
+
   // POST /orders/:id/claims
   async addClaim(ctx: TenantContext, orderId: string, dto: CreateClaimDto) {
     const order = await this.prisma.order.findFirst({
@@ -306,10 +358,22 @@ export class SalesService {
       ...(terminalId ? { terminalId } : {}),
       ...(from || to
         ? {
-            closedAt: {
-              ...(from ? { gte: businessDayStart(from) } : {}),
-              ...(to ? { lte: businessDayEnd(to) } : {}),
-            },
+            OR: [
+              {
+                businessDay: null,
+                closedAt: {
+                  ...(from ? { gte: businessDayStart(from) } : {}),
+                  ...(to ? { lte: businessDayEnd(to) } : {}),
+                },
+              },
+              // La que el dueño movió cuenta en el día que eligió.
+              {
+                businessDay: {
+                  ...(from ? { gte: from.slice(0, 10) } : {}),
+                  ...(to ? { lte: to.slice(0, 10) } : {}),
+                },
+              },
+            ],
           }
         : {}),
     };
@@ -380,7 +444,9 @@ export class SalesService {
       subtotalCOP,
       totalCOP: order.totalCOP ?? subtotalCOP,
       closedAt: order.closedAt?.toISOString() ?? null,
-      businessDay: order.closedAt ? this.businessDay(order.closedAt) : null,
+      businessDay: order.closedAt
+        ? saleDayOf({ closedAt: order.closedAt, businessDay: order.businessDay })
+        : null,
       events: order.events
         .slice()
         .sort((a, b) => a.at.getTime() - b.at.getTime())
@@ -418,10 +484,5 @@ export class SalesService {
       resolution: c.resolution ?? undefined,
       resolvedAt: c.resolvedAt?.toISOString() ?? undefined,
     };
-  }
-
-  private businessDay(date: Date) {
-    // La madrugada es de la noche anterior: mismo día que usa el cierre de caja.
-    return businessDayOf(date);
   }
 }

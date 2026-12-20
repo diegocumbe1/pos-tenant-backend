@@ -196,6 +196,8 @@ const GOODS_PURCHASE_CATEGORIES = ['INVENTORY_PURCHASE', 'KITCHEN'];
 /** Un movimiento de plata del negocio, para el flujo de caja. */
 export interface CashMovement {
   at: Date;
+  /** Día al que el dueño movió la venta. Solo para agrupar: el corte usa `at`. */
+  businessDay?: string | null;
   direction: 'IN' | 'OUT';
   /**
    * Categoría de gasto, o SALES / SALES_REFUND / RETURN_CHARGE, o la de un
@@ -1307,6 +1309,7 @@ export class FinanceService {
                 paidAt: true,
                 totalCOP: true,
                 contributions: { select: { method: true, amount: true } },
+                order: { select: { businessDay: true } },
               },
             })
           : Promise.resolve([]),
@@ -1426,6 +1429,7 @@ export class FinanceService {
           origin: 'SALES',
           amountCOP: part.amountCOP,
           method: part.method,
+          businessDay: split.order?.businessDay,
         });
       }
     }

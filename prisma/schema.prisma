@@ -1544,6 +1544,8 @@ model Order {
   costCOP    Int?
   createdAt  DateTime        @default(now())
   closedAt   DateTime?
+  /// Día 'YYYY-MM-DD' al que el dueño movió la venta. NULL = el día en que se cerró.
+  businessDay String?
 
   items          OrderItem[]
   kitchenTickets KitchenTicket[]
@@ -2211,6 +2213,8 @@ enum OrderEventType {
   CLOSED
   CLAIM
   VOIDED
+  // El dueño la contó en otro día (metadata: from, to). La hora del cobro no cambia.
+  DAY_MOVED
 }
 
 // ─── Reclamos del cliente ─────────────────────────────────────────────────────

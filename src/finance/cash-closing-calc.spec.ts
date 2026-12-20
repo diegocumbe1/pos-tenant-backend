@@ -559,6 +559,17 @@ describe('base del cajón', () => {
 });
 
 describe('día por día con la madrugada', () => {
+  it('la venta que el dueño movió sale en el día que eligió', () => {
+    const days = dailyBreakdown([
+      {
+        ...sale('2026-12-20', 93_700),
+        at: new Date('2026-12-20T13:08:00-05:00'),
+        businessDay: '2026-12-19',
+      },
+    ]);
+    expect(days.map((d) => d.day)).toEqual(['2026-12-19']);
+  });
+
   it('lo cobrado a las 12:13 a. m. es del sábado; a las 5:00, del domingo', () => {
     const at = (iso: string, amountCOP: number): CashMovement => ({
       ...sale('2026-12-19', amountCOP),
