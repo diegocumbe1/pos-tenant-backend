@@ -21,6 +21,21 @@ import {
 import { CLOSING_KINDS, type ClosingKind } from '../closing-window';
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+/** Qué era la diferencia de un cierre. */
+export const CLOSING_RESOLUTIONS = ['OWNER', 'LOST', 'SURPLUS'] as const;
+export type ClosingResolution = (typeof CLOSING_RESOLUTIONS)[number];
+
+export class ResolveClosingDto {
+  /** OWNER: la puso o la sacó el dueño. LOST: nunca apareció. SURPLUS: sobró. */
+  @IsIn(CLOSING_RESOLUTIONS)
+  resolution: ClosingResolution;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  note?: string;
+}
+
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** Los medios de cobro que pueden caer en una cuenta por defecto. */

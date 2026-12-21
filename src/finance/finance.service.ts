@@ -138,10 +138,7 @@ function barberServedWhere(
     // suelto de la clase). Contarla aquí sería ingreso inventado.
     classSessionId: null,
     coveredByChargeId: null,
-    OR: [
-      { servedAt: window },
-      { servedAt: null, scheduledAt: window },
-    ],
+    OR: [{ servedAt: window }, { servedAt: null, scheduledAt: window }],
   };
 }
 
@@ -221,6 +218,8 @@ export interface CashMovement {
   moneyAccountId?: string | null;
   /** Pagado por fuera de las cuentas del negocio: no toca ninguna. */
   outsideBusiness?: boolean;
+  /** Solo diferencias de cierre: lo que ya se confirmó (sobrante aceptado). */
+  confirmedCOP?: number;
 }
 
 /** Cómo entra a la caja cada tipo de movimiento de capital. */
@@ -1262,6 +1261,8 @@ export class FinanceService {
       closedAt: closingInstant(c),
       kind: c.kind,
       expectedTotalCOP: c.expectedTotalCOP,
+      confirmedSurplusCOP:
+        c.resolution === 'SURPLUS' ? (c.resolvedCOP ?? 0) : 0,
       lines: c.lines.map((l) => ({
         accountId: l.accountId,
         countedCOP: l.countedCOP,
@@ -1294,107 +1295,107 @@ export class FinanceService {
       expenses,
       capital,
     ] = await Promise.all([
-        includeRestaurant
-          ? this.prisma.paymentSplit.findMany({
-              where: {
-                tenantId: ctx.tenantId,
-                // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
+      includeRestaurant
+        ? this.prisma.paymentSplit.findMany({
+            where: {
+              tenantId: ctx.tenantId,
+              // Venta anulada (dueño, ya cobrada): sus pagos quedan como registro
               // pero no cuentan como ingreso.
               order: { branchId: ctx.branchId, status: { not: 'VOIDED' } },
-                // Lo servido sin cobrar no movió plata.
-                ...PAID_SPLIT_WHERE,
-                paidAt: window,
-              },
-              select: {
-                paidAt: true,
-                totalCOP: true,
-                contributions: { select: { method: true, amount: true } },
-                order: { select: { businessDay: true } },
-              },
-            })
-          : Promise.resolve([]),
-        // Las citas cobradas entran por sus pagos, no aquí.
-        includeBarber
-          ? this.prisma.barberAppointment.findMany({
-              where: { ...barberServedWhere(ctx, window), charges: { none: {} } },
-              select: {
-                scheduledAt: true,
-                servedAt: true,
-                priceCOP: true,
-                service: { select: { priceCOP: true } },
-              },
-            })
-          : Promise.resolve([]),
-        includeBarber
-          ? this.prisma.barberPayment.findMany({
-              where: barberPaymentsWhere(ctx, window),
-              select: { paidAt: true, amountCOP: true, method: true },
-            })
-          : Promise.resolve([]),
-        includeRetail
-          ? this.prisma.retailSalePayment.findMany({
-              where: {
-                tenantId: ctx.tenantId,
-                branchId: ctx.branchId,
-                voidedAt: null,
-                settledAt: window,
-                sale: { status: { not: 'VOIDED' } },
-              },
-              select: { settledAt: true, amountCOP: true, method: true },
-            })
-          : Promise.resolve([]),
-        includeRetail
-          ? this.prisma.retailSaleReturn.findMany({
-              where: {
-                tenantId: ctx.tenantId,
-                branchId: ctx.branchId,
-                voidedAt: null,
-                returnedAt: window,
-                settlement: { in: ['REFUNDED', 'CHARGED'] },
-              },
-              select: { returnedAt: true, balanceCOP: true, settlement: true },
-            })
-          : Promise.resolve([]),
-        this.prisma.expense.findMany({
-          where: {
-            tenantId: ctx.tenantId,
-            branchId: ctx.branchId,
-            incurredAt: window,
-          },
-          select: {
-            id: true,
-            incurredAt: true,
-            amountCOP: true,
-            category: true,
-            concept: true,
-            moneyAccountId: true,
-            paidOutsideBusiness: true,
-          },
-        }),
-        this.prisma.capitalMovement.findMany({
-          where: {
-            tenantId: ctx.tenantId,
-            branchId: ctx.branchId,
-            deletedAt: null,
-            // La mercancía con la que se arrancó es capital, pero no plata.
-            inKind: false,
-            occurredAt: window,
-          },
-          select: {
-            id: true,
-            occurredAt: true,
-            amountCOP: true,
-            kind: true,
-            paidFromBusiness: true,
-            fundingSource: true,
-            fundingNote: true,
-            note: true,
-            moneyAccountId: true,
-            paidOutsideBusiness: true,
-            counterpartyName: true,
-          },
-        }),
-      ]);
+              // Lo servido sin cobrar no movió plata.
+              ...PAID_SPLIT_WHERE,
+              paidAt: window,
+            },
+            select: {
+              paidAt: true,
+              totalCOP: true,
+              contributions: { select: { method: true, amount: true } },
+              order: { select: { businessDay: true } },
+            },
+          })
+        : Promise.resolve([]),
+      // Las citas cobradas entran por sus pagos, no aquí.
+      includeBarber
+        ? this.prisma.barberAppointment.findMany({
+            where: { ...barberServedWhere(ctx, window), charges: { none: {} } },
+            select: {
+              scheduledAt: true,
+              servedAt: true,
+              priceCOP: true,
+              service: { select: { priceCOP: true } },
+            },
+          })
+        : Promise.resolve([]),
+      includeBarber
+        ? this.prisma.barberPayment.findMany({
+            where: barberPaymentsWhere(ctx, window),
+            select: { paidAt: true, amountCOP: true, method: true },
+          })
+        : Promise.resolve([]),
+      includeRetail
+        ? this.prisma.retailSalePayment.findMany({
+            where: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              voidedAt: null,
+              settledAt: window,
+              sale: { status: { not: 'VOIDED' } },
+            },
+            select: { settledAt: true, amountCOP: true, method: true },
+          })
+        : Promise.resolve([]),
+      includeRetail
+        ? this.prisma.retailSaleReturn.findMany({
+            where: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              voidedAt: null,
+              returnedAt: window,
+              settlement: { in: ['REFUNDED', 'CHARGED'] },
+            },
+            select: { returnedAt: true, balanceCOP: true, settlement: true },
+          })
+        : Promise.resolve([]),
+      this.prisma.expense.findMany({
+        where: {
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          incurredAt: window,
+        },
+        select: {
+          id: true,
+          incurredAt: true,
+          amountCOP: true,
+          category: true,
+          concept: true,
+          moneyAccountId: true,
+          paidOutsideBusiness: true,
+        },
+      }),
+      this.prisma.capitalMovement.findMany({
+        where: {
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          deletedAt: null,
+          // La mercancía con la que se arrancó es capital, pero no plata.
+          inKind: false,
+          occurredAt: window,
+        },
+        select: {
+          id: true,
+          occurredAt: true,
+          amountCOP: true,
+          kind: true,
+          paidFromBusiness: true,
+          fundingSource: true,
+          fundingNote: true,
+          note: true,
+          moneyAccountId: true,
+          paidOutsideBusiness: true,
+          counterpartyName: true,
+        },
+      }),
+    ]);
 
     const rows: CashMovement[] = [];
     for (const split of splits) {

@@ -25,6 +25,7 @@ const movement = (over: Partial<CapitalMovement>): CapitalMovement => ({
   paidFromBusiness: null,
   moneyAccountId: null,
   paidOutsideBusiness: null,
+  closingId: null,
   counterpartyName: null,
   ...over,
 });

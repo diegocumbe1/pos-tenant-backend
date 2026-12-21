@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type CashClosing } from '@prisma/client';
 import { TenantContext } from '../auth/types/tenant-context.interface';
 import {
   addCalendarDaysCO,
@@ -44,13 +44,34 @@ import {
   CreateClosingDto,
   CreateMoneyAccountDto,
   CreateTransferDto,
+  ResolveClosingDto,
   UpdateMoneyAccountDto,
+  type ClosingResolution,
 } from './dto/cash-closing.dto';
 import { FinanceService } from './finance.service';
 
 const SHORTAGE_SOURCE = 'CASH_CLOSING';
 const PREVIEW_ID = '__preview__';
 const SAFE_NAME = 'Caja fuerte';
+
+const RESOLUTION_FIELDS = {
+  resolution: true,
+  resolvedCOP: true,
+  resolutionNote: true,
+} as const;
+
+/** Qué se dijo de la diferencia de un cierre. */
+const resolutionDto = (
+  closing?: {
+    resolution: string | null;
+    resolvedCOP: number | null;
+    resolutionNote: string | null;
+  } | null,
+) => ({
+  resolution: closing?.resolution ?? null,
+  resolvedCOP: closing?.resolvedCOP ?? 0,
+  resolutionNote: closing?.resolutionNote ?? null,
+});
 
 /**
  * Caja real: cuentas, cierres ("a esta fecha realmente tengo X") y traslados.
@@ -281,6 +302,7 @@ export class CashClosingsService {
       countedTotalCOP: entry.countedTotalCOP,
       expectedTotalCOP: entry.expectedTotalCOP,
       differenceCOP: entry.differenceCOP,
+      pendingCOP: entry.pendingCOP,
       expectedAtCloseCOP: entry.expectedAtCloseCOP,
       differenceAtCloseCOP: entry.differenceAtCloseCOP,
       collectedCOP: entry.collectedCOP,
@@ -321,7 +343,13 @@ export class CashClosingsService {
         branchId: ctx.branchId,
         deletedAt: null,
       },
-      select: { id: true, note: true, createdAt: true, baseCOP: true },
+      select: {
+        id: true,
+        note: true,
+        createdAt: true,
+        baseCOP: true,
+        ...RESOLUTION_FIELDS,
+      },
     });
     const branch = await this.prisma.branch.findFirst({
       where: { id: ctx.branchId, tenantId: ctx.tenantId },
@@ -332,7 +360,8 @@ export class CashClosingsService {
       (s, r) => s + (r.direction === 'IN' ? r.amountCOP : -r.amountCOP),
       0,
     );
-    const unexplainedCOP = chain.reduce((s, e) => s + e.differenceCOP, 0);
+    const differenceCOP = chain.reduce((s, e) => s + e.differenceCOP, 0);
+    const unexplainedCOP = chain.reduce((s, e) => s + e.pendingCOP, 0);
     const names = new Map(accounts.map((a) => [a.id, a.name]));
 
     return {
@@ -352,7 +381,7 @@ export class CashClosingsService {
       /** Lo que dice Lynko sin contar nada. */
       calculatedCashCOP: calculatedCOP,
       /** Lo calculado + las diferencias: lo contado más lo que se movió después. */
-      cashCOP: calculatedCOP + unexplainedCOP,
+      cashCOP: calculatedCOP + differenceCOP,
       unexplainedCOP,
       unassignedNetCOP: now?.unassignedNetCOP ?? 0,
       accounts: accounts.map((a) => ({
@@ -366,6 +395,7 @@ export class CashClosingsService {
       closings: [...chain].reverse().map((entry) => ({
         ...this.entryDto(entry, assumed),
         ...this.baseDto(entry.id, meta.get(entry.id)?.baseCOP, transfers),
+        ...resolutionDto(meta.get(entry.id)),
         note: meta.get(entry.id)?.note ?? null,
         createdAt: meta.get(entry.id)?.createdAt.toISOString() ?? null,
       })),
@@ -575,12 +605,13 @@ export class CashClosingsService {
     }
     const stash = this.planBase(dto, accounts);
     const created = await this.prisma.$transaction(async (tx) => {
+      let old: CashClosing | null = null;
       if (replaced) {
         await tx.moneyTransfer.updateMany({
           where: { tenantId: ctx.tenantId, closingId: replaced.id },
           data: { deletedAt: new Date() },
         });
-        await tx.cashClosing.update({
+        old = await tx.cashClosing.update({
           where: { id: replaced.id },
           data: { deletedAt: new Date() },
         });
@@ -616,6 +647,23 @@ export class CashClosingsService {
           },
           data: { sourceId: closing.id },
         });
+        await tx.capitalMovement.updateMany({
+          where: { tenantId: ctx.tenantId, closingId: replaced.id },
+          data: { closingId: closing.id },
+        });
+        // Un sobrante confirmado era de lo contado antes: se vuelve a confirmar.
+        if (old?.resolution && old.resolution !== 'SURPLUS') {
+          await tx.cashClosing.update({
+            where: { id: closing.id },
+            data: {
+              resolution: old.resolution,
+              resolvedCOP: old.resolvedCOP,
+              resolutionNote: old.resolutionNote,
+              resolvedAt: old.resolvedAt,
+              resolvedById: old.resolvedById,
+            },
+          });
+        }
       }
       if (stash.length) {
         const toAccountId =
@@ -721,11 +769,12 @@ export class CashClosingsService {
     const assumed = await this.assumedByClosing(ctx);
     const saved = await this.prisma.cashClosing.findUnique({
       where: { id },
-      select: { baseCOP: true },
+      select: { baseCOP: true, ...RESOLUTION_FIELDS },
     });
     return {
       ...this.entryDto(entry, assumed),
       ...this.baseDto(id, saved?.baseCOP, transfers),
+      ...resolutionDto(saved),
       ...(await this.explain(ctx, chain, entry, accounts)),
     };
   }
@@ -751,15 +800,7 @@ export class CashClosingsService {
         where: { tenantId: ctx.tenantId, closingId: id },
         data: { deletedAt: new Date() },
       }),
-      // El gasto "Faltante de caja" solo existía por este cierre.
-      this.prisma.expense.deleteMany({
-        where: {
-          tenantId: ctx.tenantId,
-          branchId: ctx.branchId,
-          sourceType: SHORTAGE_SOURCE,
-          sourceId: id,
-        },
-      }),
+      ...this.dropResolution(ctx, id),
     ]);
     return { ok: true };
   }
@@ -768,7 +809,7 @@ export class CashClosingsService {
    * "Nunca apareció": el faltante pasa a ser un gasto y baja la ganancia. Con eso
    * la diferencia queda en cero, pero el histórico lo sigue contando como pérdida.
    */
-  async assumeShortage(ctx: TenantContext, id: string) {
+  async assumeShortage(ctx: TenantContext, id: string, note?: string) {
     const accounts = await this.accounts(ctx);
     const { chain } = await this.loadChain(ctx, accounts);
     const entry = chain.find((e) => e.id === id);
@@ -787,14 +828,6 @@ export class CashClosingsService {
       },
       select: { id: true, amountCOP: true },
     });
-    // Con la hora del cierre: si ese día hubo varias jornadas, es de esta y no de
-    // la primera. Sin pasarse de su día, salvo que la jornada sea de madrugada.
-    const dayEnd = dayEndCO(entry.day);
-    const incurredAt =
-      entry.closedAt > dayEnd &&
-      (!entry.previousClosedAt || entry.previousClosedAt < dayEnd)
-        ? dayEnd
-        : entry.closedAt;
     const expenseId = already?.id ?? `cashshort_${id}`;
     const amountCOP = (already?.amountCOP ?? 0) - entry.differenceCOP;
     const data = {
@@ -803,19 +836,150 @@ export class CashClosingsService {
       category: CASH_SHORTAGE_CATEGORY,
       concept: `Faltante de caja del ${entry.day}`,
       amountCOP,
-      incurredAt,
+      incurredAt: this.insideClosing(entry),
+      note: note ?? null,
       sourceType: SHORTAGE_SOURCE,
       sourceId: id,
       // Esa plata no salió de una cuenta: desapareció. Cuenta en el total, y no
       // debe pedir que alguien diga de cuál salió.
       paidOutsideBusiness: true,
     };
-    await this.prisma.expense.upsert({
-      where: { id: expenseId },
-      create: { id: expenseId, ...data },
-      update: data,
-    });
+    await this.prisma.$transaction([
+      this.prisma.expense.upsert({
+        where: { id: expenseId },
+        create: { id: expenseId, ...data },
+        update: data,
+      }),
+      this.prisma.cashClosing.update({
+        where: { id },
+        data: this.resolutionData(ctx, 'LOST', entry.differenceCOP, note),
+      }),
+    ]);
     return this.detail(ctx, id);
+  }
+
+  /**
+   * Un instante que cae dentro del cierre. Con su hora: si ese día hubo varias
+   * jornadas, es de esta y no de la primera. Sin pasarse de su día, salvo que la
+   * jornada sea de madrugada.
+   */
+  private insideClosing(entry: ChainEntry) {
+    const dayEnd = dayEndCO(entry.day);
+    return entry.closedAt > dayEnd &&
+      (!entry.previousClosedAt || entry.previousClosedAt < dayEnd)
+      ? dayEnd
+      : entry.closedAt;
+  }
+
+  private resolutionData(
+    ctx: TenantContext,
+    resolution: ClosingResolution,
+    resolvedCOP: number,
+    note?: string,
+  ) {
+    return {
+      resolution,
+      resolvedCOP,
+      resolutionNote: note ?? null,
+      resolvedAt: new Date(),
+      resolvedById: ctx.userId,
+    };
+  }
+
+  /**
+   * Decir qué era la diferencia, para que el cierre deje de estar pendiente:
+   * - OWNER: la puso (aporte) o la sacó (retiro) el dueño. Queda en Inversión.
+   * - LOST: nunca apareció, es un gasto.
+   * - SURPLUS: sobró y no se sabe por qué. No crea ningún movimiento ni ganancia.
+   */
+  async resolve(ctx: TenantContext, id: string, dto: ResolveClosingDto) {
+    const note = dto.note?.trim() || undefined;
+    if (dto.resolution === 'LOST') return this.assumeShortage(ctx, id, note);
+    const accounts = await this.accounts(ctx);
+    const { chain } = await this.loadChain(ctx, accounts);
+    const entry = chain.find((e) => e.id === id);
+    if (!entry) throw new NotFoundException('Ese cierre no existe');
+    const amount = entry.differenceCOP;
+    if (entry.pendingCOP === 0) {
+      throw new BadRequestException('Ese cierre no tiene nada por confirmar');
+    }
+    const resolved = this.resolutionData(ctx, dto.resolution, amount, note);
+    if (dto.resolution === 'SURPLUS') {
+      if (amount < 0) {
+        throw new BadRequestException('En ese cierre falta plata, no sobra');
+      }
+      await this.prisma.cashClosing.update({ where: { id }, data: resolved });
+      return this.detail(ctx, id);
+    }
+    // Si toda la diferencia está en una cuenta, es de esa. Si no, cuenta solo en
+    // el total: repartirla sería adivinar.
+    const off = entry.lines.filter((l) => l.differenceCOP !== 0);
+    const moneyAccountId =
+      off.length === 1 && off[0].differenceCOP === amount
+        ? off[0].accountId
+        : null;
+    await this.prisma.$transaction([
+      this.prisma.capitalMovement.create({
+        data: {
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          userId: ctx.userId,
+          kind: amount > 0 ? 'CONTRIBUTION' : 'OWNER_WITHDRAWAL',
+          amountCOP: Math.abs(amount),
+          occurredAt: this.insideClosing(entry),
+          closingId: id,
+          note:
+            note ??
+            `${amount > 0 ? 'Sobrante' : 'Faltante'} del cierre del ${entry.day}`,
+          moneyAccountId,
+          paidOutsideBusiness: moneyAccountId ? null : true,
+        },
+      }),
+      this.prisma.cashClosing.update({ where: { id }, data: resolved }),
+    ]);
+    return this.detail(ctx, id);
+  }
+
+  /** Se confirmó por error: la diferencia vuelve a quedar sin explicar. */
+  async unresolve(ctx: TenantContext, id: string) {
+    const closing = await this.prisma.cashClosing.findFirst({
+      where: {
+        id,
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        deletedAt: null,
+      },
+      select: { id: true },
+    });
+    if (!closing) throw new NotFoundException('Ese cierre no existe');
+    await this.prisma.$transaction([
+      ...this.dropResolution(ctx, id),
+      this.prisma.cashClosing.update({
+        where: { id },
+        data: {
+          resolution: null,
+          resolvedCOP: null,
+          resolutionNote: null,
+          resolvedAt: null,
+          resolvedById: null,
+        },
+      }),
+    ]);
+    return this.detail(ctx, id);
+  }
+
+  /** Lo que solo existe porque alguien confirmó la diferencia de ese cierre. */
+  private dropResolution(ctx: TenantContext, id: string) {
+    const own = { tenantId: ctx.tenantId, branchId: ctx.branchId };
+    return [
+      this.prisma.expense.deleteMany({
+        where: { ...own, sourceType: SHORTAGE_SOURCE, sourceId: id },
+      }),
+      this.prisma.capitalMovement.updateMany({
+        where: { ...own, closingId: id, deletedAt: null },
+        data: { deletedAt: new Date() },
+      }),
+    ];
   }
 
   /** Decir de qué cuenta salió algo que se quedó sin cuenta. */

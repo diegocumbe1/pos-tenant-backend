@@ -32,6 +32,8 @@ export interface ClosingInput {
   closedAt?: Date;
   kind?: string | null;
   expectedTotalCOP: number;
+  /** Sobrante que el dueño confirmó sin saber de dónde salió. */
+  confirmedSurplusCOP?: number;
   lines: Array<{
     accountId: string;
     countedCOP: number;
@@ -69,6 +71,8 @@ export interface ChainEntry {
   /** Lo esperado HOY, con los movimientos actuales. */
   expectedTotalCOP: number;
   differenceCOP: number;
+  /** De la diferencia, lo que nadie ha explicado ni confirmado. */
+  pendingCOP: number;
   /** Lo esperado cuando se cerró: la foto de auditoría. */
   expectedAtCloseCOP: number;
   differenceAtCloseCOP: number;
@@ -82,6 +86,20 @@ export interface ChainEntry {
 
 const net = (row: CashMovement) =>
   row.direction === 'IN' ? row.amountCOP : -row.amountCOP;
+
+/**
+ * Lo que queda por explicar. Confirmar un sobrante no inventa un movimiento: la
+ * diferencia sigue ahí, pero deja de pedir que alguien la revise. Si después
+ * sobra más, o resulta que falta, eso nuevo sí vuelve a quedar pendiente.
+ */
+export function pendingDifference(
+  differenceCOP: number,
+  confirmedSurplusCOP = 0,
+): number {
+  return differenceCOP > 0
+    ? Math.max(0, differenceCOP - confirmedSurplusCOP)
+    : differenceCOP;
+}
 
 /** Cuánto entró por ventas con cada medio: contra esto se cuenta la caja. */
 export function collectedByMethod(
@@ -178,6 +196,7 @@ export function computeChain(
     const movedCOP = windowRows.reduce((s, r) => s + net(r), 0);
     const countedTotalCOP = closing.lines.reduce((s, l) => s + l.countedCOP, 0);
     const expectedTotalCOP = previousTotal + movedCOP;
+    const differenceCOP = countedTotalCOP - expectedTotalCOP;
 
     entries.push({
       id: closing.id,
@@ -190,7 +209,8 @@ export function computeChain(
       openingCOP: previousTotal,
       countedTotalCOP,
       expectedTotalCOP,
-      differenceCOP: countedTotalCOP - expectedTotalCOP,
+      differenceCOP,
+      pendingCOP: pendingDifference(differenceCOP, closing.confirmedSurplusCOP),
       expectedAtCloseCOP: closing.expectedTotalCOP,
       differenceAtCloseCOP: countedTotalCOP - closing.expectedTotalCOP,
       collectedCOP: windowRows
@@ -231,6 +251,7 @@ export function differenceRows(chain: ChainEntry[], at: (day: string) => Date) {
         origin: 'RECONCILIATION',
         amountCOP: Math.abs(entry.differenceCOP),
         refId: entry.id,
+        confirmedCOP: entry.differenceCOP - entry.pendingCOP,
       }),
     );
 }
@@ -422,9 +443,7 @@ export function monthlyHistory(
     months.set(month, row);
     const assumed = assumedByClosing.get(entry.id) ?? 0;
     const open =
-      Math.abs(entry.differenceCOP) > CASH_TOLERANCE_COP
-        ? entry.differenceCOP
-        : 0;
+      Math.abs(entry.pendingCOP) > CASH_TOLERANCE_COP ? entry.pendingCOP : 0;
     row.closings += 1;
     row.assumedCOP += assumed;
     row.shortageCOP += assumed + Math.max(0, -open);

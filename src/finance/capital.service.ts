@@ -520,10 +520,14 @@ export class CapitalService {
     // sugerido contaría dos veces lo que el dueño haya puesto de verdad.
     const differences = movements.filter((m) => m.origin === 'RECONCILIATION');
     const verified = differences.length > 0 || (await this.hasClosings(ctx));
-    const unexplainedCOP = differences.reduce(
+    const differenceCOP = differences.reduce(
       (s, r) => s + (r.direction === 'IN' ? r.amountCOP : -r.amountCOP),
       0,
     );
+    // Un sobrante confirmado ya no pide explicación.
+    const unexplainedCOP =
+      differenceCOP -
+      differences.reduce((s, r) => s + (r.confirmedCOP ?? 0), 0);
     const cashCOP = verified ? rawCashCOP : rawCashCOP + pendingSuggestedCOP;
     const assets = await this.assets(ctx, vertical);
     // Lo que el negocio prestó sigue siendo suyo: salió de la caja, pero se lo deben.
@@ -694,7 +698,7 @@ export class CapitalService {
         /** Suma de las diferencias de cierre aún sin explicar (− = falta). */
         unexplainedCOP,
         /** Lo que dice Lynko sin contar: la caja sin las diferencias. */
-        calculatedCashCOP: rawCashCOP - unexplainedCOP,
+        calculatedCashCOP: rawCashCOP - differenceCOP,
         /** Lo que el negocio prestó y aún le deben. */
         loansReceivableCOP,
         inventoryCOP: assets.inventoryCOP,

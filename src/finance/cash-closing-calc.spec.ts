@@ -6,6 +6,7 @@ import {
   dailyBreakdown,
   differenceRows,
   monthlyHistory,
+  pendingDifference,
   splitBase,
   type ClosingInput,
 } from './cash-closing-calc';
@@ -593,5 +594,42 @@ describe('día por día con la madrugada', () => {
       ['2026-12-19', 49_900],
       ['2026-12-20', 7],
     ]);
+  });
+});
+
+describe('lo que queda por explicar', () => {
+  it('un sobrante confirmado deja de estar pendiente, sin moverlo de la caja', () => {
+    const [entry] = computeChain(
+      [
+        {
+          id: 'c',
+          day: '2026-12-20',
+          expectedTotalCOP: 0,
+          confirmedSurplusCOP: 170900,
+          lines: [
+            { accountId: 'a', countedCOP: 170900, expectedSnapshotCOP: null },
+          ],
+        },
+      ],
+      [],
+      [],
+      [],
+    );
+    expect(entry.differenceCOP).toBe(170900);
+    expect(entry.pendingCOP).toBe(0);
+    expect(monthlyHistory([entry], new Map(), '2026-12')[0]).toMatchObject({
+      status: 'OK',
+      correctClosings: 1,
+      surplusCOP: 0,
+    });
+    const [row] = differenceRows([entry], () => new Date());
+    expect(row).toMatchObject({ amountCOP: 170900, confirmedCOP: 170900 });
+  });
+
+  it('si después sobra más, o falta, lo nuevo sí queda pendiente', () => {
+    expect(pendingDifference(200, 150)).toBe(50);
+    expect(pendingDifference(100, 150)).toBe(0);
+    expect(pendingDifference(-80, 150)).toBe(-80);
+    expect(pendingDifference(-80)).toBe(-80);
   });
 });

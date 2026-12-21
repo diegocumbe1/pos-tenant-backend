@@ -33,6 +33,7 @@ import {
   CreateClosingDto,
   CreateMoneyAccountDto,
   CreateTransferDto,
+  ResolveClosingDto,
   UpdateMoneyAccountDto,
 } from './dto/cash-closing.dto';
 
@@ -40,7 +41,13 @@ import {
 @ApiBearerAuth()
 @ApiSecurity('X-Tenant-Id')
 @ApiSecurity('X-Branch-Id')
-@UseGuards(JwtAuthGuard, PasswordSetGuard, TenantGuard, PermissionsGuard, PlanFeatureGuard)
+@UseGuards(
+  JwtAuthGuard,
+  PasswordSetGuard,
+  TenantGuard,
+  PermissionsGuard,
+  PlanFeatureGuard,
+)
 @RequirePlanFeature('cashClosing')
 @RequirePermissions('restaurant:finance:read')
 @Controller('finance/cash')
@@ -106,6 +113,27 @@ export class CashClosingsController {
   @ApiOperation({ summary: 'Asume el faltante como gasto "Faltante de caja"' })
   assumeShortage(@CurrentTenant() ctx: TenantContext, @Param('id') id: string) {
     return this.cash.assumeShortage(ctx, id);
+  }
+
+  @Post('closings/:id/resolve')
+  @RequirePermissions('restaurant:finance:write')
+  @ApiOperation({ summary: 'Confirma la diferencia de un cierre, con nota' })
+  resolveClosing(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: ResolveClosingDto,
+  ) {
+    return this.cash.resolve(ctx, id, dto);
+  }
+
+  @Delete('closings/:id/resolve')
+  @RequirePermissions('restaurant:finance:write')
+  @ApiOperation({ summary: 'Deshace lo que se confirmó de un cierre' })
+  unresolveClosing(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+  ) {
+    return this.cash.unresolve(ctx, id);
   }
 
   @Put('assign')
