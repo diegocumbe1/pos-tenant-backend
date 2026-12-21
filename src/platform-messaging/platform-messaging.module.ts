@@ -4,6 +4,7 @@ import { EmailPlatformChannel } from './channels/email.channel';
 import { WhatsAppPlatformChannel } from './channels/whatsapp.channel';
 import { EMAIL_CHANNEL, WHATSAPP_CHANNEL } from './channels/channel.interface';
 import { PlatformMessagingController } from './platform-messaging.controller';
+import { PublicContactController } from './public-contact.controller';
 import { MessageSenderService } from './services/message-sender.service';
 import { MessagingSettingsService } from './services/messaging-settings.service';
 import { PaymentMethodsService } from './services/payment-methods.service';
@@ -18,7 +19,7 @@ import { PlanPricingService } from '../platform/pricing/plan-pricing.service';
 
 @Module({
   imports: [WhatsAppModule],
-  controllers: [PlatformMessagingController],
+  controllers: [PlatformMessagingController, PublicContactController],
   providers: [
     TemplatesService,
     TemplateRendererService,

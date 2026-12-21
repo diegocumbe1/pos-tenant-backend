@@ -198,6 +198,20 @@ export class UpdateMessagingSettingsDto {
   @IsString()
   @MaxLength(200)
   signature?: string;
+
+  @ApiPropertyOptional({
+    example: '+57 304 253 7532',
+    description:
+      'WhatsApp comercial de Lynko (botón de los candados de plan). Se guarda en dígitos; vacío lo borra.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(25)
+  @Matches(/^[\d\s()+-]*$/, {
+    message:
+      'El WhatsApp solo puede tener números, espacios, +, - y paréntesis.',
+  })
+  salesWhatsApp?: string;
 }
 
 export class PreviewMessageDto {

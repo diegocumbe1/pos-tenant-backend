@@ -654,6 +654,12 @@ model BarberAppointment {
   // auditoría. Mismo patrón que `retail_sales.soldAt`.
   // null = cita aún no completada, o completada antes de esta migración.
   servedAt     DateTime?
+  // Hora REAL en que empezó y terminó ("Empezar" / "Terminar"). Al empezar o
+  // terminar, scheduledAt/scheduledEnd se corren a la hora real para que el
+  // espacio ocupado sea el verdadero; la hora agendada original queda en el
+  // evento STARTED o RESCHEDULED. null = no se registró (citas viejas incluidas).
+  startedAt    DateTime?
+  endedAt      DateTime?
   // Precio y costo congelados al completar la cita. Hasta ahora el ingreso se
   // leía del BarberService ACTUAL: reprecio o renombrar reescribía el histórico
   // entero. null = cita no completada, o completada antes de este cambio.
@@ -747,6 +753,8 @@ enum BarberAppointmentEventKind {
   CANCELLED // se canceló
   NO_SHOW // el cliente no llegó
   NOTE // una anotación a mano, sin más consecuencia
+  STARTED // empezó (a la hora real; la agendada queda en el detalle)
+  RESCHEDULED // se corrió de hora (p. ej. porque la anterior se atrasó)
 }
 
 /**
@@ -3227,6 +3235,10 @@ model PlatformMessagingSettings {
   // últimos 4 caracteres, para que la UI pueda decir si está puesta sin filtrarla.
   resendApiKey        String?
   signature           String?  @default("Equipo Lynko")
+  // WhatsApp comercial de Lynko, en dígitos con indicativo (573…). Lo usan los
+  // candados de plan ("Escribir por WhatsApp") vía GET /public/contact. Se edita
+  // en la consola; la migración 20261221120000 sembró el valor inicial.
+  salesWhatsApp       String?
   updatedAt           DateTime @updatedAt
 
   @@map("platform_messaging_settings")

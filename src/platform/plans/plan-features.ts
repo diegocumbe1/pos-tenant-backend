@@ -46,6 +46,14 @@ export const PLAN_FEATURES = {
     appointmentScheduling: false,
     whatsappReminders: false,
     googleCalendarSync: false,
+    // Restaurante: combos y promociones (docs/PLAN_COMBOS_Y_PROMOCIONES_RESTAURANTE.md).
+    // Los límites cuentan combos creados y promociones ACTIVAS a la vez.
+    combos: false,
+    maxCombos: 0,
+    promotions: false,
+    maxActivePromotions: 0,
+    promotionsWeekdays: false,
+    manualDiscount: false,
   },
   PRO: {
     maxBranches: 3,
@@ -73,6 +81,13 @@ export const PLAN_FEATURES = {
     appointmentScheduling: true,
     whatsappReminders: true,
     googleCalendarSync: false,
+    combos: true,
+    maxCombos: 5,
+    promotions: true,
+    maxActivePromotions: 2,
+    // "Miércoles de…": Premium. A un Pro se le habilita con override por negocio.
+    promotionsWeekdays: false,
+    manualDiscount: false,
   },
   PREMIUM: {
     maxBranches: Infinity,
@@ -101,6 +116,13 @@ export const PLAN_FEATURES = {
     appointmentScheduling: true,
     whatsappReminders: true,
     googleCalendarSync: true,
+    combos: true,
+    maxCombos: Infinity,
+    promotions: true,
+    maxActivePromotions: Infinity,
+    promotionsWeekdays: true,
+    // Descuento en caja (% ⇄ $): opcional, el dueño lo activa en Ajustes.
+    manualDiscount: true,
   },
 } as const satisfies Record<Plan, Record<string, boolean | number>>;
 
