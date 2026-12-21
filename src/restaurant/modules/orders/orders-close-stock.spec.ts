@@ -176,3 +176,47 @@ describe('OrdersService.close — inventario de lo no enviado a cocina', () => {
     expect(tx.order.update.mock.calls[0][0].data.costCOP).toBe(3900 * 3);
   });
 });
+
+// Un combo no tiene receta propia: descuenta la de sus componentes × cantidad,
+// según la foto guardada en la línea (docs/PLAN_COMBOS_Y_PROMOCIONES_RESTAURANTE.md).
+describe('OrdersService.close — combos', () => {
+  it('descuenta el inventario y el costo de los componentes del combo', async () => {
+    const { service, tx } = build([
+      item({
+        id: 'i1',
+        productId: 'p-combo',
+        name: 'Combo Pareja',
+        priceCOP: 52000,
+        qty: 2,
+        sentQty: 0,
+        // Por UNA unidad de combo: 2 hamburguesas y 2 cervezas.
+        comboComponents: [
+          { productId: 'p-burger', name: 'Original Burger', qty: 2 },
+          { productId: 'p-cerveza', name: 'Cerveza', qty: 2 },
+        ],
+      }),
+    ]);
+
+    await service.close(ctx, 'o1', {} as any);
+
+    // Pidió las recetas de los componentes, no la del combo.
+    const asked = tx.recipeLine.findMany.mock.calls[0][0].where.productId.in;
+    expect(asked.sort()).toEqual(['p-burger', 'p-cerveza']);
+
+    const movements = tx.stockMovement.createMany.mock.calls[0][0].data;
+    expect(
+      movements.map((m: any) => [m.ingredientId, m.quantity, m.newStock]),
+    ).toEqual([
+      [carne.id, -520, 480], // 130 g × 2 hamburguesas × 2 combos
+      [cerveza.id, -4, -4], // 1 × 2 cervezas × 2 combos
+    ]);
+    // Costo de UNA unidad de combo = 2 × 3900 + 2 × 2500, congelado en la línea.
+    expect(tx.orderItem.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['i1'] } },
+      data: { unitCostCOP: 2 * 3900 + 2 * 2500 },
+    });
+    expect(tx.order.update.mock.calls[0][0].data.costCOP).toBe(
+      2 * (2 * 3900 + 2 * 2500),
+    );
+  });
+});

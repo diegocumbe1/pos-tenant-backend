@@ -5,6 +5,10 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { MenuPublicConfig } from '@prisma/client';
+import {
+  resolveFeatureValue,
+  type FeatureOverrides,
+} from '../../../platform/plans/plan-features';
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
@@ -82,6 +86,8 @@ export class MenuPublicService {
           select: {
             id: true,
             name: true,
+            plan: true,
+            featureOverrides: true,
             vertical: { select: { code: true } },
           },
         },
@@ -121,9 +127,42 @@ export class MenuPublicService {
           ...(config.showUnavailable ? {} : { isAvailable: true }),
           ...branchFilter,
         },
+        include: {
+          comboItems: {
+            orderBy: { sortOrder: 'asc' },
+            include: {
+              component: {
+                select: { name: true, isAvailable: true, deletedAt: true },
+              },
+            },
+          },
+        },
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       }),
     ]);
+
+    // Combos: fuera de la carta si el plan ya no los incluye o si un componente
+    // fue borrado; "no disponible" si alguno está agotado.
+    const combosAllowed = !!resolveFeatureValue(
+      config.tenant.plan,
+      'combos',
+      config.tenant.featureOverrides as FeatureOverrides | null,
+    );
+    const visibleProducts = products
+      .filter(
+        (p) =>
+          p.kind !== 'COMBO' ||
+          (combosAllowed &&
+            p.comboItems.length > 0 &&
+            p.comboItems.every((c) => !c.component.deletedAt)),
+      )
+      .map((p) => ({
+        ...p,
+        isAvailable:
+          p.isAvailable &&
+          p.comboItems.every((c) => c.component.isAvailable),
+      }))
+      .filter((p) => config.showUnavailable || p.isAvailable);
 
     const categoryRank = new Map(
       config.categoryOrder.map((id, index) => [id, index]),
@@ -153,7 +192,7 @@ export class MenuPublicService {
           emoji: category.emoji,
           sortOrder: category.sortOrder,
         })),
-      products: products
+      products: visibleProducts
         .sort(
           (a, b) =>
             (productRank.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
@@ -171,6 +210,11 @@ export class MenuPublicService {
           imageUrls: config.showImages ? product.imageUrls : [],
           isAvailable: product.isAvailable,
           sortOrder: product.sortOrder,
+          // Combo: qué trae ("1 Hamburguesa · 1 Gaseosa"). Vacío en productos normales.
+          comboItems: product.comboItems.map((c) => ({
+            name: c.component.name,
+            qty: c.qty,
+          })),
         })),
     };
   }

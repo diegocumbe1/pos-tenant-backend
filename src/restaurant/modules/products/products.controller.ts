@@ -22,6 +22,12 @@ import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { ProductsService } from './products.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
+import { UpsertComboDto } from './dto/combo.dto';
+import { CombosService } from './combos.service';
+import {
+  PlanFeatureGuard,
+  RequirePlanFeature,
+} from '../../../platform/guards/plan-feature.guard';
 
 type TimedRequest = Request & { requestTimings?: Record<string, number> };
 
@@ -32,7 +38,10 @@ type TimedRequest = Request & { requestTimings?: Record<string, number> };
 @UseGuards(JwtAuthGuard, TenantGuard)
 @Controller('restaurant/products')
 export class ProductsController {
-  constructor(private readonly productsService: ProductsService) {}
+  constructor(
+    private readonly productsService: ProductsService,
+    private readonly combosService: CombosService,
+  ) {}
 
   @Get()
   async findAll(
@@ -58,6 +67,31 @@ export class ProductsController {
     @Body() dto: CreateProductDto,
   ) {
     return this.productsService.create(ctx, dto);
+  }
+
+  // ─── Combos (solo planes que incluyen `combos`) ─────────────────────────────
+  // Borrar, pausar y listar un combo va por las rutas de producto de siempre.
+
+  @Post('combos')
+  @HttpCode(HttpStatus.CREATED)
+  @UseGuards(PlanFeatureGuard)
+  @RequirePlanFeature('combos')
+  createCombo(
+    @CurrentTenant() ctx: TenantContext,
+    @Body() dto: UpsertComboDto,
+  ) {
+    return this.combosService.create(ctx, dto);
+  }
+
+  @Patch('combos/:id')
+  @UseGuards(PlanFeatureGuard)
+  @RequirePlanFeature('combos')
+  updateCombo(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: UpsertComboDto,
+  ) {
+    return this.combosService.update(ctx, id, dto);
   }
 
   @Patch(':id')

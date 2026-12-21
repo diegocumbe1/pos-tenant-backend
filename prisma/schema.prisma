@@ -1291,6 +1291,8 @@ model Product {
   isAvailable     Boolean         @default(true)
   sortOrder       Int             @default(0)
   targetMarginPct Float           @default(65)
+  // 'ITEM' (producto normal) | 'COMBO' (agrupa otros productos, ver ProductComboItem).
+  kind            String          @default("ITEM")
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
   deletedAt       DateTime?
@@ -1299,11 +1301,33 @@ model Product {
   kitchenItems KitchenTicketItem[]
   recipeLines  RecipeLine[]
   priceHistory ProductPriceHistory[]
+  comboItems   ProductComboItem[]    @relation("ComboParent")
+  usedInCombos ProductComboItem[]    @relation("ComboComponent")
 
   @@index([tenantId])
   @@index([tenantId, branchId, deletedAt])
   @@index([categoryId])
   @@map("products")
+}
+
+// Componente de un combo: el combo `comboProductId` trae `qty` unidades de
+// `componentProductId`. El inventario y el costo del combo salen de las recetas
+// de sus componentes. Un combo no contiene otro combo.
+model ProductComboItem {
+  id                 String   @id @default(cuid())
+  tenantId           String
+  comboProductId     String
+  combo              Product  @relation("ComboParent", fields: [comboProductId], references: [id], onDelete: Cascade)
+  componentProductId String
+  component          Product  @relation("ComboComponent", fields: [componentProductId], references: [id], onDelete: Cascade)
+  qty                Int
+  sortOrder          Int      @default(0)
+  createdAt          DateTime @default(now())
+
+  @@unique([comboProductId, componentProductId])
+  @@index([tenantId])
+  @@index([componentProductId])
+  @@map("product_combo_items")
 }
 
 // ─── Inventario ──────────────────────────────────────────────────────────────
@@ -1537,24 +1561,24 @@ model RestaurantTable {
 // ─── Órdenes ──────────────────────────────────────────────────────────────────
 
 model Order {
-  id         String          @id @default(cuid())
-  tenantId   String
-  tenant     Tenant          @relation(fields: [tenantId], references: [id])
-  branchId   String
-  branch     Branch          @relation(fields: [branchId], references: [id])
-  tableId    String
-  table      RestaurantTable @relation(fields: [tableId], references: [id])
-  terminalId String?
-  waiterId   String?
-  waiter     User?           @relation("waiters", fields: [waiterId], references: [id])
-  status     String          @default("OPEN") // "OPEN" | "CLOSED"
-  totalCOP   Int?
+  id          String          @id @default(cuid())
+  tenantId    String
+  tenant      Tenant          @relation(fields: [tenantId], references: [id])
+  branchId    String
+  branch      Branch          @relation(fields: [branchId], references: [id])
+  tableId     String
+  table       RestaurantTable @relation(fields: [tableId], references: [id])
+  terminalId  String?
+  waiterId    String?
+  waiter      User?           @relation("waiters", fields: [waiterId], references: [id])
+  status      String          @default("OPEN") // "OPEN" | "CLOSED"
+  totalCOP    Int?
   // Costo de lo vendido, congelado al cerrar (suma de OrderItem.unitCostCOP*qty).
   // null = la orden es anterior al costeo o ningún ítem tenía receta. NUNCA 0
   // por defecto: 0 significaría "costó cero" e inflaría el margen.
-  costCOP    Int?
-  createdAt  DateTime        @default(now())
-  closedAt   DateTime?
+  costCOP     Int?
+  createdAt   DateTime        @default(now())
+  closedAt    DateTime?
   /// Día 'YYYY-MM-DD' al que el dueño movió la venta. NULL = el día en que se cerró.
   businessDay String?
 
@@ -1574,26 +1598,29 @@ model Order {
 }
 
 model OrderItem {
-  id          String   @id @default(cuid())
-  orderId     String
-  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  productId   String
-  product     Product  @relation(fields: [productId], references: [id])
+  id              String   @id @default(cuid())
+  orderId         String
+  order           Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId       String
+  product         Product  @relation(fields: [productId], references: [id])
   // Identidad de la línea. Permite el mismo producto en varias líneas con
   // distintas notas/opciones. El backend usa `lineKey ?? productId`.
-  lineKey     String
-  name        String
-  priceCOP    Int
+  lineKey         String
+  name            String
+  priceCOP        Int
   // Costo de receta de UNA unidad, congelado al enviar a cocina (que es cuando
   // el insumo se consume de verdad). null = producto sin receta cargada.
-  unitCostCOP Int?
-  qty         Int
-  sentQty     Int      @default(0)
+  unitCostCOP     Int?
+  qty             Int
+  sentQty         Int      @default(0)
   // Opciones/especificaciones del ítem (persistidas para orden + comanda).
-  notes       String?
-  additions   Json?
-  modifiers   Json?
-  addedAt     DateTime @default(now())
+  notes           String?
+  additions       Json?
+  modifiers       Json?
+  // Combo: foto de sus componentes al venderlo, por UNA unidad del combo:
+  // [{ productId, name, qty }]. null = producto normal.
+  comboComponents Json?
+  addedAt         DateTime @default(now())
 
   @@unique([orderId, lineKey])
   @@index([orderId])
@@ -1624,22 +1651,24 @@ model KitchenTicket {
 }
 
 model KitchenTicketItem {
-  id        String        @id @default(cuid())
-  ticketId  String
-  ticket    KitchenTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
-  productId String
-  product   Product       @relation(fields: [productId], references: [id])
-  lineKey   String
-  name      String
-  qty       Int
+  id              String        @id @default(cuid())
+  ticketId        String
+  ticket          KitchenTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  productId       String
+  product         Product       @relation(fields: [productId], references: [id])
+  lineKey         String
+  name            String
+  qty             Int
   // Cuántas unidades de esta línea ya están en la mesa (entrega parcial). 0..qty.
   // La comanda pasa a SERVED cuando todas sus líneas llegan a qty.
-  servedQty Int           @default(0)
+  servedQty       Int           @default(0)
   // Opciones/especificaciones copiadas del OrderItem al enviar a cocina, para
   // que la comanda impresa muestre las notas de cada plato.
-  notes     String?
-  additions Json?
-  modifiers Json?
+  notes           String?
+  additions       Json?
+  modifiers       Json?
+  // Combo: componentes copiados del OrderItem, para que cocina vea qué preparar.
+  comboComponents Json?
 
   @@unique([ticketId, lineKey])
   @@map("kitchen_ticket_items")

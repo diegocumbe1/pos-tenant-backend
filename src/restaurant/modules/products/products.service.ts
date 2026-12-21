@@ -4,17 +4,45 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
+import {
+  resolveFeatureValue,
+  type FeatureOverrides,
+} from '../../../platform/plans/plan-features';
+import { PRODUCT_KIND } from './combo.util';
+
+/** Componentes que se leen con cada producto (vacío si no es combo). */
+const COMBO_ITEMS_INCLUDE = {
+  comboItems: {
+    orderBy: { sortOrder: 'asc' as const },
+    include: {
+      component: {
+        select: {
+          id: true,
+          name: true,
+          priceCOP: true,
+          isAvailable: true,
+          deletedAt: true,
+        },
+      },
+    },
+  },
+};
+
+type ProductWithComboItems = Prisma.ProductGetPayload<{
+  include: typeof COMBO_ITEMS_INCLUDE;
+}>;
 
 @Injectable()
 export class ProductsService {
   constructor(private readonly prisma: PrismaService) {}
 
   async findAll(ctx: TenantContext) {
-    const [products, categories] = await Promise.all([
+    const [rows, categories] = await Promise.all([
       this.prisma.product.findMany({
         where: {
           tenantId: ctx.tenantId,
@@ -23,6 +51,7 @@ export class ProductsService {
             ? { OR: [{ branchId: null }, { branchId: ctx.branchId }] }
             : { branchId: null }),
         },
+        include: COMBO_ITEMS_INCLUDE,
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       }),
       this.prisma.productCategory.findMany({
@@ -36,7 +65,68 @@ export class ProductsService {
       }),
     ]);
 
+    // Si el plan ya no incluye combos (bajó a Básico), salen de la carta y del
+    // POS sin borrarse: al volver a subir de plan reaparecen igual. Solo se
+    // consulta el plan cuando hay combos, para no sumar una query a todos.
+    const hasCombos = rows.some((p) => p.kind === PRODUCT_KIND.COMBO);
+    const combosAllowed = hasCombos ? await this.combosAllowed(ctx) : true;
+    const products = rows
+      .filter((p) => combosAllowed || p.kind !== PRODUCT_KIND.COMBO)
+      .map((p) => this.toDto(p));
+
     return { products, categories };
+  }
+
+  /** Un producto con la misma forma que `findAll` (para responder al crear/editar). */
+  async findOneDto(ctx: TenantContext, id: string) {
+    const product = await this.prisma.product.findFirst({
+      where: { id, tenantId: ctx.tenantId, deletedAt: null },
+      include: COMBO_ITEMS_INCLUDE,
+    });
+    if (!product) throw new NotFoundException(`Product ${id} not found`);
+    return this.toDto(product);
+  }
+
+  /**
+   * Forma pública de un producto. En un combo:
+   *  - `comboItems`: sus componentes con cantidad y precio suelto actual.
+   *  - `comboUnavailable`: componentes agotados o borrados. Mientras haya alguno,
+   *    el combo sale como no disponible (`isAvailable: false`) aunque su propio
+   *    interruptor esté encendido; `comboPaused` dice cómo está ese interruptor.
+   */
+  private toDto(product: ProductWithComboItems) {
+    const { comboItems, ...rest } = product;
+    if (product.kind !== PRODUCT_KIND.COMBO) return rest;
+    const unavailable = comboItems
+      .filter((item) => item.component.deletedAt || !item.component.isAvailable)
+      .map((item) => item.component.name);
+    return {
+      ...rest,
+      isAvailable: product.isAvailable && unavailable.length === 0,
+      comboPaused: !product.isAvailable,
+      comboUnavailable: unavailable,
+      comboItems: comboItems.map((item) => ({
+        productId: item.componentProductId,
+        name: item.component.name,
+        qty: item.qty,
+        priceCOP: item.component.priceCOP,
+      })),
+    };
+  }
+
+  private async combosAllowed(ctx: TenantContext): Promise<boolean> {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: ctx.tenantId },
+      select: { plan: true, featureOverrides: true },
+    });
+    return (
+      !!tenant &&
+      !!resolveFeatureValue(
+        tenant.plan,
+        'combos',
+        tenant.featureOverrides as FeatureOverrides | null,
+      )
+    );
   }
 
   async create(ctx: TenantContext, dto: CreateProductDto) {
@@ -84,14 +174,14 @@ export class ProductsService {
       await this.recordPriceHistory(ctx, id, updated.priceCOP, updated.targetMarginPct);
     }
 
-    return updated;
+    return this.findOneDto(ctx, id);
   }
 
   /**
    * Registra una entrada del histórico de precio. Best-effort: si la tabla aún no
    * existe (migración sin aplicar) o falla, NO bloquea el create/update del producto.
    */
-  private async recordPriceHistory(
+  async recordPriceHistory(
     ctx: TenantContext,
     productId: string,
     priceCOP: number,
@@ -128,10 +218,12 @@ export class ProductsService {
       where: { id },
       select: { isAvailable: true },
     });
-    return this.prisma.product.update({
+    await this.prisma.product.update({
       where: { id },
       data: { isAvailable: !product.isAvailable },
     });
+    // Misma forma que la lista: en un combo, `isAvailable` ya cuenta sus componentes.
+    return this.findOneDto(ctx, id);
   }
 
   async remove(ctx: TenantContext, id: string) {
@@ -155,6 +247,16 @@ export class ProductsService {
     if (product.tenantId !== tenantId) {
       throw new ForbiddenException('Product does not belong to your tenant');
     }
+  }
+
+  /** Valida que la categoría sirva en esta sede y devuelve su id. */
+  async categoryForBranch(ctx: TenantContext, categoryId: string) {
+    await this.assertCategoryAvailableForBranch(
+      categoryId,
+      ctx.tenantId,
+      ctx.branchId,
+    );
+    return categoryId;
   }
 
   private async assertCategoryAvailableForBranch(

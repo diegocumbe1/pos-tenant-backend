@@ -327,7 +327,14 @@ export class InventoryService {
   }
 
   async upsertRecipeLine(ctx: TenantContext, dto: UpsertRecipeLineDto) {
-    await this.assertProduct(ctx, dto.productId);
+    const product = await this.assertProduct(ctx, dto.productId);
+    // El inventario de un combo sale de las recetas de sus componentes; una
+    // receta propia descontaría los insumos dos veces.
+    if (product.kind === 'COMBO') {
+      throw new BadRequestException(
+        'Un combo no lleva receta propia: descuenta los insumos de los productos que trae.',
+      );
+    }
     const ingredient = await this.assertIngredient(ctx, dto.ingredientId);
     assertCompatibleUnits(
       dto.unit,
@@ -631,8 +638,25 @@ export class InventoryService {
     };
   }
 
-  async productCost(ctx: TenantContext, productId: string) {
+  async productCost(
+    ctx: TenantContext,
+    productId: string,
+  ): Promise<ReturnType<InventoryService['toProductCost']>> {
     const product = await this.assertProduct(ctx, productId);
+    if (product.kind === 'COMBO') {
+      const components = await this.prisma.productComboItem.findMany({
+        where: { comboProductId: productId },
+        select: { componentProductId: true, qty: true },
+      });
+      const componentCosts = await Promise.all(
+        components.map((c) => this.productCost(ctx, c.componentProductId)),
+      );
+      const costById = new Map(
+        componentCosts.map((c) => [c.productId, c.recipeCostCOP]),
+      );
+      return this.toComboCost(product, components, costById);
+    }
+
     const lines = await this.prisma.recipeLine.findMany({
       where: { tenantId: ctx.tenantId, branchId: ctx.branchId, productId },
       include: { ingredient: true },
@@ -648,14 +672,55 @@ export class InventoryService {
         deletedAt: null,
         OR: [{ branchId: null }, { branchId: ctx.branchId }],
       },
+      include: {
+        comboItems: { select: { componentProductId: true, qty: true } },
+      },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
 
-    const costs = await Promise.all(
-      products.map((product) => this.productCost(ctx, product.id)),
+    // Primero los productos normales; los combos suman lo de sus componentes.
+    const itemCosts = await Promise.all(
+      products
+        .filter((product) => product.kind !== 'COMBO')
+        .map((product) => this.productCost(ctx, product.id)),
+    );
+    const costById = new Map(
+      itemCosts.map((c) => [c.productId, c.recipeCostCOP]),
+    );
+    const itemCostById = new Map(itemCosts.map((c) => [c.productId, c]));
+    const costs = products.map((product) =>
+      product.kind === 'COMBO'
+        ? this.toComboCost(product, product.comboItems, costById)
+        : itemCostById.get(product.id)!,
     );
 
     return { costs };
+  }
+
+  /**
+   * Costo de un combo = Σ costo de receta de cada componente × cantidad. Un
+   * componente sin receta suma 0, igual que en la carta. Sin líneas propias.
+   */
+  private toComboCost(
+    product: Product,
+    components: Array<{ componentProductId: string; qty: number }>,
+    costById: Map<string, number>,
+  ) {
+    const recipeCostCOP = components.reduce(
+      (sum, c) => sum + (costById.get(c.componentProductId) ?? 0) * c.qty,
+      0,
+    );
+    const marginCOP = product.priceCOP - recipeCostCOP;
+    return {
+      productId: product.id,
+      name: product.name,
+      priceCOP: product.priceCOP,
+      recipeCostCOP,
+      marginCOP,
+      marginPct: product.priceCOP > 0 ? (marginCOP / product.priceCOP) * 100 : 0,
+      targetMarginPct: product.targetMarginPct,
+      recipeLines: [] as ReturnType<InventoryService['toRecipeLineDto']>[],
+    };
   }
 
   private async assertIngredient(ctx: TenantContext, id: string) {

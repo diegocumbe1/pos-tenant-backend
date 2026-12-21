@@ -291,6 +291,7 @@ export class KitchenService {
         notes: i.notes ?? null,
         additions: i.additions ?? null,
         modifiers: i.modifiers ?? null,
+        comboComponents: i.comboComponents ?? null,
       })),
     };
   }

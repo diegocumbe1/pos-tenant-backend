@@ -36,6 +36,16 @@ import { RequestMetricsStore } from '../../../monitoring/request-metrics.store';
 import { convertQuantity as convertUnitQuantity } from '../inventory/unit-conversion';
 import { productUnitCostCOP } from '../inventory/recipe-cost';
 import { valueIngredientAt } from '../inventory/stock-valuation';
+import {
+  PRODUCT_KIND,
+  comboComponentLabels,
+  parseComboComponents,
+  type ComboComponentSnapshot,
+} from '../products/combo.util';
+import {
+  resolveFeatureValue,
+  type FeatureOverrides,
+} from '../../../platform/plans/plan-features';
 
 // Opciones para las transacciones interactivas de órdenes. El default de
 // Prisma es timeout 5s / maxWait 2s, que se queda corto cuando la DB está
@@ -50,6 +60,17 @@ const ORDER_INCLUDE = {
   kitchenTickets: { include: { items: true } },
   paymentSplits: { include: { contributions: true, items: true } },
 } as const;
+
+/** Componentes de un combo, leídos junto con el producto al venderlo. */
+const COMBO_COMPONENTS_INCLUDE = {
+  comboItems: {
+    orderBy: { sortOrder: 'asc' as const },
+    include: { component: { select: { name: true, deletedAt: true } } },
+  },
+};
+type ProductWithComboComponents = Prisma.ProductGetPayload<{
+  include: typeof COMBO_COMPONENTS_INCLUDE;
+}>;
 
 @Injectable()
 export class OrdersService {
@@ -134,9 +155,11 @@ export class OrdersService {
         tenantId: ctx.tenantId,
         deletedAt: null,
       },
+      include: COMBO_COMPONENTS_INCLUDE,
     });
     if (products.length !== productIds.length)
       throw new NotFoundException('One or more products not found');
+    await this.assertCombosSellable(ctx, products);
 
     const productMap = new Map(products.map((p) => [p.id, p]));
 
@@ -160,6 +183,9 @@ export class OrdersService {
                     ...this.itemOptionData(
                       i,
                       productMap.get(i.productId)!.priceCOP,
+                    ),
+                    comboComponents: this.comboSnapshot(
+                      productMap.get(i.productId)!,
                     ),
                   })),
                 }
@@ -249,10 +275,12 @@ export class OrdersService {
               tenantId: ctx.tenantId,
               deletedAt: null,
             },
+            include: COMBO_COMPONENTS_INCLUDE,
           })
         : [];
     if (products.length !== productIds.length)
       throw new NotFoundException('One or more products not found');
+    await this.assertCombosSellable(ctx, products);
 
     const productMap = new Map(products.map((p) => [p.id, p]));
 
@@ -307,6 +335,9 @@ export class OrdersService {
             ...this.itemOptionData(
               item,
               productMap.get(item.productId)!.priceCOP,
+            ),
+            comboComponents: this.comboSnapshot(
+              productMap.get(item.productId)!,
             ),
           })),
         });
@@ -426,6 +457,7 @@ export class OrdersService {
               notes: i.notes ?? null,
               additions: i.additions ?? Prisma.DbNull,
               modifiers: i.modifiers ?? Prisma.DbNull,
+              comboComponents: i.comboComponents ?? Prisma.DbNull,
             })),
           },
         },
@@ -546,8 +578,16 @@ export class OrdersService {
 
     const order = await this.assertOpenOrder(ticket.orderId, ctx.tenantId);
 
-    // Recetas de los productos del envío, para restaurar stock.
-    const productIds = [...new Set(ticket.items.map((i) => i.productId))];
+    // Recetas de los productos del envío, para restaurar stock. Un combo
+    // devuelve lo de sus componentes (foto copiada a la comanda).
+    const sourcesByTicketItem = new Map(
+      ticket.items.map((ti) => [ti.id, this.recipeSourcesOf(ti)]),
+    );
+    const productIds = [
+      ...new Set(
+        [...sourcesByTicketItem.values()].flat().map((src) => src.productId),
+      ),
+    ];
     const recipeLines = await this.prisma.recipeLine.findMany({
       where: {
         tenantId: ctx.tenantId,
@@ -571,12 +611,18 @@ export class OrdersService {
     >();
     const movements: Prisma.StockMovementCreateManyInput[] = [];
     for (const ti of ticket.items) {
-      for (const line of linesByProduct.get(ti.productId) ?? []) {
+      const lines = (sourcesByTicketItem.get(ti.id) ?? []).flatMap((src) =>
+        (linesByProduct.get(src.productId) ?? []).map((line) => ({
+          line,
+          perUnit: src.qty,
+        })),
+      );
+      for (const { line, perUnit } of lines) {
         ingredientById.set(line.ingredientId, line.ingredient);
         const usableRatio = 1 - line.ingredient.technicalWastePercentage / 100;
         if (usableRatio <= 0) continue;
         const netRequiredInRecipeUnit = convertUnitQuantity(
-          line.quantity * ti.qty,
+          line.quantity * perUnit * ti.qty,
           line.unit,
           line.ingredient.recipeUnit,
           line.ingredient,
@@ -810,11 +856,16 @@ export class OrdersService {
     const stockBalances = new Map<string, number>();
     const ingredientById = new Map<string, any>();
     if (restoreStock) {
+      // Un combo devuelve lo de sus componentes × cantidad.
+      const sources = this.recipeSourcesOf(orderItem);
+      const perUnitByProduct = new Map(
+        sources.map((src) => [src.productId, src.qty]),
+      );
       const recipeLines = await this.prisma.recipeLine.findMany({
         where: {
           tenantId: ctx.tenantId,
           branchId: ctx.branchId,
-          productId: orderItem.productId,
+          productId: { in: [...perUnitByProduct.keys()] },
         },
         include: { ingredient: true },
       });
@@ -822,8 +873,9 @@ export class OrdersService {
         ingredientById.set(line.ingredientId, line.ingredient);
         const usableRatio = 1 - line.ingredient.technicalWastePercentage / 100;
         if (usableRatio <= 0) continue;
+        const perUnit = perUnitByProduct.get(line.productId) ?? 1;
         const net = convertUnitQuantity(
-          line.quantity * qty,
+          line.quantity * perUnit * qty,
           line.unit,
           line.ingredient.recipeUnit,
           line.ingredient,
@@ -1668,16 +1720,25 @@ export class OrdersService {
       qty: number;
       sentQty: number;
       unitCostCOP: number | null;
+      comboComponents?: Prisma.JsonValue | null;
     }>,
     options: { allowNegative: boolean; noteSuffix?: string },
   ): Promise<Map<string, number>> {
     const unitCostByItemId = new Map<string, number>();
     if (pendingItems.length === 0) return unitCostByItemId;
 
+    // De qué recetas sale cada línea: la suya, o en un combo las de sus
+    // componentes × cantidad, según la foto guardada al venderlo.
+    const sourcesByItemId = new Map(
+      pendingItems.map((item) => [item.id, this.recipeSourcesOf(item)]),
+    );
+
     // Una sola query para TODAS las recetas de los productos pendientes
     // (antes era un findMany por ítem → N round-trips a la DB).
     const pendingProductIds = [
-      ...new Set(pendingItems.map((i) => i.productId)),
+      ...new Set(
+        [...sourcesByItemId.values()].flat().map((src) => src.productId),
+      ),
     ];
     const recipeLines = await tx.recipeLine.findMany({
       where: {
@@ -1706,11 +1767,17 @@ export class OrdersService {
     for (const item of pendingItems) {
       const itemQty = item.qty - item.sentQty;
       if (itemQty <= 0) continue;
-      for (const line of linesByProduct.get(item.productId) ?? []) {
+      const lines = (sourcesByItemId.get(item.id) ?? []).flatMap((src) =>
+        (linesByProduct.get(src.productId) ?? []).map((line) => ({
+          line,
+          perUnit: src.qty,
+        })),
+      );
+      for (const { line, perUnit } of lines) {
         ingredientById.set(line.ingredientId, line.ingredient);
 
         const netRequiredInRecipeUnit = convertUnitQuantity(
-          line.quantity * itemQty,
+          line.quantity * perUnit * itemQty,
           line.unit,
           line.ingredient.recipeUnit,
           line.ingredient,
@@ -1783,10 +1850,14 @@ export class OrdersService {
     for (const item of pendingItems) {
       if (item.unitCostCOP !== null) continue; // ya costeado en un envío previo
       try {
-        const lines = linesByProduct.get(item.productId) ?? [];
-        const unitCostCOP = productUnitCostCOP(
-          lines.map((line) => ({ line, ingredient: line.ingredient })),
+        // En un combo, el costo de una unidad es la suma de sus componentes.
+        const lines = (sourcesByItemId.get(item.id) ?? []).flatMap((src) =>
+          (linesByProduct.get(src.productId) ?? []).map((line) => ({
+            line: { ...line, quantity: line.quantity * src.qty },
+            ingredient: line.ingredient,
+          })),
         );
+        const unitCostCOP = productUnitCostCOP(lines);
         if (unitCostCOP === null) continue; // sin receta → queda null, no 0
         unitCostByItemId.set(item.id, unitCostCOP);
         const bucket = itemIdsByCost.get(unitCostCOP);
@@ -1972,6 +2043,7 @@ export class OrdersService {
         notes?: string | null;
         additions?: Prisma.JsonValue;
         modifiers?: Prisma.JsonValue;
+        comboComponents?: Prisma.JsonValue;
       }>;
     },
   ) {
@@ -1993,6 +2065,7 @@ export class OrdersService {
           notes: i.notes ?? null,
           additions: this.asStringArray(i.additions),
           modifiers: this.asModifierLabels(i.modifiers),
+          comboComponents: comboComponentLabels(i.comboComponents, i.qty),
         })),
       });
       await this.printJobs.enqueue({
@@ -2010,6 +2083,73 @@ export class OrdersService {
   // envía, caemos al `productId` (comportamiento previo, un producto = una línea).
   private lineKeyOf(item: { lineKey?: string; productId: string }): string {
     return item.lineKey ?? item.productId;
+  }
+
+  /** Recetas de las que sale una línea: la del producto o las de los componentes del combo. */
+  private recipeSourcesOf(item: {
+    productId: string;
+    comboComponents?: Prisma.JsonValue | null;
+  }): Array<{ productId: string; qty: number }> {
+    const components = parseComboComponents(item.comboComponents);
+    if (components.length === 0) return [{ productId: item.productId, qty: 1 }];
+    return components.map((c) => ({ productId: c.productId, qty: c.qty }));
+  }
+
+  /** Foto de los componentes de un combo para la línea; DbNull si es producto normal. */
+  private comboSnapshot(
+    product: ProductWithComboComponents,
+  ): Prisma.InputJsonValue | typeof Prisma.DbNull {
+    if (product.kind !== PRODUCT_KIND.COMBO) return Prisma.DbNull;
+    const snapshot: ComboComponentSnapshot[] = product.comboItems.map((c) => ({
+      productId: c.componentProductId,
+      name: c.component.name,
+      qty: c.qty,
+    }));
+    return snapshot as unknown as Prisma.InputJsonValue;
+  }
+
+  /**
+   * Un combo solo se vende si el plan lo incluye y si ninguno de sus componentes
+   * fue borrado. Agotado no bloquea aquí, igual que un producto normal: eso lo
+   * muestra la carta.
+   */
+  private async assertCombosSellable(
+    ctx: TenantContext,
+    products: ProductWithComboComponents[],
+  ) {
+    const combos = products.filter((p) => p.kind === PRODUCT_KIND.COMBO);
+    if (combos.length === 0) return;
+
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: ctx.tenantId },
+      select: { plan: true, featureOverrides: true },
+    });
+    const allowed =
+      !!tenant &&
+      !!resolveFeatureValue(
+        tenant.plan,
+        'combos',
+        tenant.featureOverrides as FeatureOverrides | null,
+      );
+    if (!allowed) {
+      throw new ForbiddenException({
+        code: 'PLAN_FEATURE_NOT_INCLUDED',
+        feature: 'combos',
+        message: 'Tu plan actual no incluye combos.',
+      });
+    }
+    for (const combo of combos) {
+      const missing = combo.comboItems.find((c) => c.component.deletedAt);
+      if (combo.comboItems.length === 0 || missing) {
+        throw new UnprocessableEntityException(
+          `El combo "${combo.name}" no se puede vender: ${
+            missing
+              ? `"${missing.component.name}" ya no está en la carta`
+              : 'no tiene productos'
+          }. Edítalo en Combos y promociones.`,
+        );
+      }
+    }
   }
 
   // Datos de opciones + precio a persistir para un ítem. El precio nunca baja del

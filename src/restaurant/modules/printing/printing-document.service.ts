@@ -24,6 +24,8 @@ export interface KitchenTicketDoc {
     notes?: string | null;
     additions?: string[];
     modifiers?: string[];
+    /** Combo: qué lleva en total para esta línea ("2 Hamburguesa sencilla"). */
+    comboComponents?: string[];
   }>;
 }
 
@@ -104,6 +106,9 @@ export class PrintingDocumentService {
     blocks.push({ kind: 'line' });
     for (const item of input.items) {
       blocks.push({ kind: 'text', text: `${item.qty}x  ${item.name}`, size: 'md', bold: true });
+      // Combo: lo que cocina prepara, en total para la línea.
+      for (const component of item.comboComponents ?? [])
+        blocks.push({ kind: 'text', text: `   · ${component}`, size: 'sm' });
       // Opciones/especificaciones del plato, debajo del nombre.
       for (const mod of item.modifiers ?? [])
         blocks.push({ kind: 'text', text: `   + ${mod}`, size: 'sm' });
