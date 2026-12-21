@@ -17,6 +17,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CapitalService } from './capital.service';
 import {
   CASH_SHORTAGE_CATEGORY,
+  balanceFromSalesIn,
   closingHints,
   collectedByMethod,
   computeChain,
@@ -562,8 +563,33 @@ export class CashClosingsService {
         })),
       },
     ];
-    const { chain } = await this.loadChain(ctx, accounts, inputs);
-    const entry = chain.find((e) => e.id === PREVIEW_ID)!;
+    const loaded = await this.loadChain(ctx, accounts, inputs);
+    let { chain } = loaded;
+    let entry = chain.find((e) => e.id === PREVIEW_ID)!;
+    // Banco con "lo que entró hoy": se vuelve saldo y se calcula otra vez.
+    if (lines.some((l) => l.salesInCOP !== undefined)) {
+      const preview = inputs[inputs.length - 1];
+      preview.lines = preview.lines.map((line) => {
+        const salesIn = lines.find(
+          (l) => l.accountId === line.accountId,
+        )?.salesInCOP;
+        if (salesIn === undefined) return line;
+        const balance = balanceFromSalesIn(
+          entry,
+          line.accountId,
+          salesIn,
+          accounts,
+        );
+        if (balance === null) {
+          throw new BadRequestException(
+            'En el primer cierre escribe el saldo del banco, no solo lo que entró hoy',
+          );
+        }
+        return { ...line, countedCOP: balance };
+      });
+      chain = computeChain(inputs, loaded.rows, loaded.transfers, accounts);
+      entry = chain.find((e) => e.id === PREVIEW_ID)!;
+    }
     return { accounts, chain, entry, replaced };
   }
 

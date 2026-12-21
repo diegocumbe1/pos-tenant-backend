@@ -99,6 +99,15 @@ export class ClosingLineDto {
   @IsInt()
   @Min(0)
   keepCOP?: number;
+
+  /**
+   * Banco o billetera: lo que entró hoy por transferencias de clientes, en vez
+   * del saldo. Lynko arma el saldo con lo que traía y lo que se movió aparte.
+   */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  salesInCOP?: number;
 }
 
 export class ClosingPreviewDto {

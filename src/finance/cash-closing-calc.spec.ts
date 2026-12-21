@@ -1,6 +1,7 @@
 import {
   collectedByMethod,
   closingHints,
+  balanceFromSalesIn,
   computeChain,
   currentBalances,
   dailyBreakdown,
@@ -631,5 +632,42 @@ describe('lo que queda por explicar', () => {
     expect(pendingDifference(100, 150)).toBe(0);
     expect(pendingDifference(-80, 150)).toBe(-80);
     expect(pendingDifference(-80)).toBe(-80);
+  });
+});
+
+describe('banco con lo que entró hoy', () => {
+  it('arma el saldo con lo que traía, sin volver a pedirlo', () => {
+    const rows = [
+      sale('2026-12-21', 974300, 'TRANSFER'),
+      sale('2026-12-21', 847100, 'CASH'),
+      expense('2026-12-21', 50000, { moneyAccountId: 'bank' }),
+    ];
+    const [, today] = computeChain(
+      [
+        closing('a', '2026-12-20', 200000, 2159200),
+        closing('b', '2026-12-21', 1047100, 0),
+      ],
+      rows,
+      [],
+      accounts,
+    );
+    // Llegó todo: el saldo es lo que traía + lo cobrado − lo que salió.
+    expect(balanceFromSalesIn(today, 'bank', 974300, accounts)).toBe(
+      2159200 + 974300 - 50000,
+    );
+    // Faltó una transferencia de 30.000: el saldo baja eso.
+    expect(balanceFromSalesIn(today, 'bank', 944300, accounts)).toBe(
+      2159200 + 944300 - 50000,
+    );
+  });
+
+  it('en el primer cierre no hay con qué armarlo', () => {
+    const [first] = computeChain(
+      [closing('a', '2026-12-20', 0, 0)],
+      [sale('2026-12-20', 1000, 'TRANSFER')],
+      [],
+      accounts,
+    );
+    expect(balanceFromSalesIn(first, 'bank', 1000, accounts)).toBeNull();
   });
 });

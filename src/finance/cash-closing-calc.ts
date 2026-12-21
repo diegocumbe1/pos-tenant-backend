@@ -239,6 +239,39 @@ export function computeChain(
   return entries;
 }
 
+/** Lo cobrado por ventas que cayó en una cuenta dentro de un cierre. */
+export function salesInto(
+  entry: ChainEntry,
+  accountId: string,
+  accounts: ClosingAccount[],
+): number {
+  return entry.rows
+    .filter(
+      (r) =>
+        r.origin === 'SALES' &&
+        r.direction === 'IN' &&
+        !r.outsideBusiness &&
+        rowAccount(r, accounts) === accountId,
+    )
+    .reduce((s, r) => s + r.amountCOP, 0);
+}
+
+/**
+ * Del "entró hoy" al saldo: lo que Lynko esperaba en la cuenta, cambiando lo
+ * cobrado por lo que se dijo que llegó. Así solo se revisan las transferencias
+ * de clientes; gastos y traslados de esa cuenta se toman como anotados.
+ */
+export function balanceFromSalesIn(
+  entry: ChainEntry,
+  accountId: string,
+  salesInCOP: number,
+  accounts: ClosingAccount[],
+): number | null {
+  const line = entry.lines.find((l) => l.accountId === accountId);
+  if (!line || line.expectedCOP === null) return null;
+  return line.expectedCOP - salesInto(entry, accountId, accounts) + salesInCOP;
+}
+
 /** Las filas de plata que representan cada diferencia, para sumarlas a la caja. */
 export function differenceRows(chain: ChainEntry[], at: (day: string) => Date) {
   return chain
