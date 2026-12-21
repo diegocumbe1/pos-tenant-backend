@@ -30,6 +30,7 @@ import {
   BackfillRecurringExpenseDto,
   CorrectPaymentDto,
   CreatePaymentDto,
+  DeleteTenantDto,
   UpdatePaymentTraceDto,
   CreateRecurringExpenseDto,
   PlanPriceHistoryQueryDto,
@@ -58,6 +59,7 @@ import { AlexaSkillsService } from '../integrations/alexa/alexa-skills.service';
 import { PaymentCorrectionsService } from './payment-corrections';
 import { PlatformService } from './platform.service';
 import { PlanPricingService } from './pricing/plan-pricing.service';
+import { TenantDeletionService } from './tenant-deletion.service';
 
 /**
  * Backoffice de plataforma (super-admin, cross-tenant).
@@ -74,6 +76,7 @@ export class PlatformController {
     private readonly alexaSkills: AlexaSkillsService,
     private readonly pricing: PlanPricingService,
     private readonly corrections: PaymentCorrectionsService,
+    private readonly tenantDeletion: TenantDeletionService,
   ) {}
 
   // ─── Configuracion comercial global ──────────────────────────────────────────
@@ -508,6 +511,31 @@ export class PlatformController {
     @PlatformActor() actor: AuthenticatedUser,
   ) {
     return this.platform.setTenantStatus(id, dto, actor.id);
+  }
+
+  // ─── Borrado definitivo ──────────────────────────────────────────────────────
+
+  @Get('tenants/:id/deletion-preview')
+  @ApiOperation({
+    summary: 'What deleting this tenant would remove, and what blocks it',
+  })
+  getDeletionPreview(@Param('id') id: string) {
+    return this.tenantDeletion.preview(id);
+  }
+
+  @Post('tenants/:id/delete')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Permanently delete a tenant and all its data (cascade)',
+    description:
+      'Requires the tenant to be suspended/cancelled, the slug typed back and a reason. Runs in one transaction.',
+  })
+  deleteTenant(
+    @Param('id') id: string,
+    @Body() dto: DeleteTenantDto,
+    @PlatformActor() actor: AuthenticatedUser,
+  ) {
+    return this.tenantDeletion.delete(id, dto, actor.id);
   }
 
   // ─── Usuarios del tenant ──────────────────────────────────────────────────────

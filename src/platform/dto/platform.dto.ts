@@ -14,6 +14,7 @@ import {
   Matches,
   MaxLength,
   Min,
+  MinLength,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
@@ -329,6 +330,27 @@ export class SubscriptionActionDto {
   @IsOptional()
   @IsString()
   reason?: string;
+}
+
+/** Borrado definitivo de un negocio: doble confirmación + motivo. */
+export class DeleteTenantDto {
+  @ApiProperty({ description: 'El slug del negocio, escrito a mano' })
+  @IsString()
+  @IsNotEmpty()
+  confirmText!: string;
+
+  @ApiProperty({ description: 'Por qué se borra (queda en el historial)' })
+  @IsString()
+  @MinLength(10)
+  @MaxLength(500)
+  reason!: string;
+
+  @ApiPropertyOptional({
+    description: 'Obligatorio si el negocio tiene pagos registrados',
+  })
+  @IsOptional()
+  @IsBoolean()
+  acknowledgePayments?: boolean;
 }
 
 export class SetUserStatusDto {

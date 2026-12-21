@@ -578,6 +578,17 @@ export class WhatsAppSessionManager
     return { status: state.status };
   }
 
+  /**
+   * Cierra los clientes en memoria de un negocio que se va a borrar. A propósito
+   * no toca Storage ni hace logout: la fila de whatsapp_sessions se va con el
+   * negocio, y desde local el bucket es el de producción.
+   */
+  async releaseTenant(tenantId: string): Promise<void> {
+    for (const [key, state] of [...this.sessions]) {
+      if (key.startsWith(`${tenantId}:`)) await this.destroyClient(key, state);
+    }
+  }
+
   async disconnect(tenantId: string, branchId: string): Promise<void> {
     const key = sessionKey(tenantId, branchId);
     const state = this.sessions.get(key);

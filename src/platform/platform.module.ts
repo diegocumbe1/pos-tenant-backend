@@ -21,6 +21,7 @@ import { PaymentCorrectionsService } from './payment-corrections';
 import { PublicPricingController } from './pricing/public-pricing.controller';
 import { SupportCasesController } from './support-cases/support-cases.controller';
 import { SupportCasesService } from './support-cases/support-cases.service';
+import { TenantDeletionService } from './tenant-deletion.service';
 
 @Module({
   // forwardRef: AlexaModule depende del asistente, que depende de éste.
@@ -46,6 +47,7 @@ import { SupportCasesService } from './support-cases/support-cases.service';
     PaymentReceiptsService,
     PaymentCorrectionsService,
     SupportCasesService,
+    TenantDeletionService,
   ],
   exports: [
     PlatformService,
