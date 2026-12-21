@@ -198,7 +198,8 @@ export class BarberPublicService {
     const services = await this.prisma.barberService.findMany({
       // Solo lo que se agenda: un plan, un paquete o una clase grupal no se
       // reservan como cita (la clase tiene cupo y su propio horario).
-      where: { branchId, isActive: true, kind: 'SERVICE' },
+      // showOnSite=false: el negocio lo agenda por dentro, no se ofrece online.
+      where: { branchId, isActive: true, showOnSite: true, kind: 'SERVICE' },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
     return services.map((service) => ({

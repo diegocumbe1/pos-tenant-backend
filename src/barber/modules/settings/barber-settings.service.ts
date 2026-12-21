@@ -259,7 +259,10 @@ export class BarberSettingsService {
         city: branch.address?.includes('Bogot') ? 'Bogota' : undefined,
         heroTitle: tenant.name,
         heroDescription: 'Reserva tu cita online',
-        description: 'Tu barberia favorita, reserva online sin filas.',
+        // Sin `description` de fábrica: esta tabla la usan barberías,
+        // gimnasios y canchas, y una frase fija ("Tu barbería favorita…")
+        // terminaba en la vista previa de WhatsApp de un gimnasio. Vacío, el
+        // sitio arma la descripción con el nombre, la dirección y la ciudad.
       },
       include: this.includeRelations(),
     });

@@ -17,6 +17,19 @@ import {
 } from './vertical-site-strategy';
 
 /**
+ * Frase que `ensureSettings` guardaba de fábrica en `BarberSettings.description`
+ * hasta dic-2026, sin importar si el negocio era barbería, gimnasio o cancha.
+ * Los negocios creados antes la tienen guardada; se trata como "vacío".
+ */
+const LEGACY_DEFAULT_DESCRIPTION =
+  'Tu barberia favorita, reserva online sin filas.';
+
+function ownDescription(value: string | null | undefined): string | undefined {
+  const text = value?.trim();
+  return text && text !== LEGACY_DEFAULT_DESCRIPTION ? text : undefined;
+}
+
+/**
  * Barber vertical: a booking-first public site backed by `BarberSettings` and
  * `BarberService`. Preserves the original (pre-generalization) behavior.
  */
@@ -42,10 +55,10 @@ export class BarberSiteStrategy implements VerticalSiteStrategy {
       slug: settings?.bookingSlug ?? slugify(seed.tenant.name),
       status: settings?.publicProfilePublished ? 'published' : 'draft',
       seoTitle: settings?.heroTitle ?? seed.tenant.name,
-      seoDescription:
-        settings?.description ??
-        settings?.heroDescription ??
-        `${publicCopy.primaryCta} online`,
+      // Solo la descripción que escribió el dueño. Sin ella queda vacía y la
+      // página arma "Nombre · dirección, ciudad" para la vista previa; el
+      // subtítulo de portada ("Reserva tu cita online") dice poco del negocio.
+      seoDescription: ownDescription(settings?.description),
       ogImageUrl: settings?.heroImageUrl ?? settings?.themeBannerImageUrl,
       themePrimary: settings?.themePrimaryColor ?? undefined,
       themeAccent: settings?.themeAccentColor ?? undefined,
@@ -65,7 +78,7 @@ export class BarberSiteStrategy implements VerticalSiteStrategy {
           eyebrow: settings?.eyebrow,
           subtitle:
             settings?.heroDescription ?? `${publicCopy.primaryCta} online`,
-          body: settings?.description,
+          body: ownDescription(settings?.description),
           ctaLabel: publicCopy.primaryCta,
           ctaAction: 'open_booking',
         },

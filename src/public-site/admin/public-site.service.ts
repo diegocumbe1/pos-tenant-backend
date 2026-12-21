@@ -684,7 +684,8 @@ export class PublicSiteService {
     }
 
     const services = await this.prisma.barberService.findMany({
-      where: { branchId: site.branchId, isActive: true },
+      // showOnSite=false: activo por dentro (cobros, clases) pero solo interno.
+      where: { branchId: site.branchId, isActive: true, showOnSite: true },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       select: {
         id: true,

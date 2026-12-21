@@ -67,6 +67,7 @@ export class BarberServicesService {
         sessionsAccumulate: dto.sessionsAccumulate,
         capacity: dto.capacity,
         primaryImageUrl: dto.primaryImageUrl,
+        showOnSite: dto.showOnSite,
         sortOrder: dto.sortOrder,
       },
       include: {
@@ -118,6 +119,7 @@ export class BarberServicesService {
         capacity: dto.capacity,
         primaryImageUrl: dto.primaryImageUrl,
         isActive: dto.isActive,
+        showOnSite: dto.showOnSite,
         sortOrder: dto.sortOrder,
       },
       include: {
@@ -273,6 +275,7 @@ export class BarberServicesService {
           capacity: source.capacity,
           primaryImageUrl: source.primaryImageUrl,
           isActive: source.isActive,
+          showOnSite: source.showOnSite,
           sortOrder: source.sortOrder,
         },
       });
@@ -380,6 +383,7 @@ export class BarberServicesService {
       capacity: service.capacity,
       primaryImageUrl: service.primaryImageUrl,
       isActive: service.isActive,
+      showOnSite: service.showOnSite,
       sortOrder: service.sortOrder,
       createdAt: service.createdAt,
       updatedAt: service.updatedAt,

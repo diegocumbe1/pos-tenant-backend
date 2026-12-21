@@ -495,6 +495,9 @@ model BarberService {
   capacity             Int      @default(1)
   primaryImageUrl      String?
   isActive             Boolean  @default(true)
+  // Sale en el sitio público y en la reserva online. Apagado sigue activo por
+  // dentro (cobros, clases, agenda): es "solo interno", no archivado.
+  showOnSite           Boolean  @default(true)
   sortOrder            Int      @default(0)
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
@@ -1899,6 +1902,8 @@ model CapitalMovement {
   moneyAccount        MoneyAccount? @relation(fields: [moneyAccountId], references: [id], onDelete: SetNull)
   /// Aporte que pagó directamente un gasto: nunca pasó por una cuenta.
   paidOutsideBusiness Boolean?
+  /// El cierre de caja cuya diferencia explica: se borra con él.
+  closingId           String?
   /// LOAN_OUT: a quién le prestó el negocio. Aportes y LOAN_IN: de quién o de qué tarjeta salió ("TC Paola").
   counterpartyName    String?
 
@@ -1989,6 +1994,14 @@ model CashClosing {
   countedTotalCOP  Int
   /// Efectivo que se dejó en el cajón para arrancar. NULL = se dejó todo.
   baseCOP          Int?
+  /// Qué se dijo de la diferencia: 'OWNER' (la puso o la sacó el dueño),
+  /// 'LOST' (nunca apareció) o 'SURPLUS' (sobró y no se sabe). NULL = nada aún.
+  resolution       String?
+  /// Cuánto se confirmó: positivo sobraba, negativo faltaba.
+  resolvedCOP      Int?
+  resolutionNote   String?
+  resolvedAt       DateTime?
+  resolvedById     String?
   note             String?
   userId           String?
   createdAt        DateTime  @default(now())

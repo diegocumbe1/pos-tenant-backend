@@ -153,6 +153,11 @@ export class CreateBarberServiceDto {
   @IsUrl({ require_tld: false })
   primaryImageUrl?: string;
 
+  // false = solo interno: no sale en el sitio ni en la reserva online.
+  @IsOptional()
+  @IsBoolean()
+  showOnSite?: boolean;
+
   @IsOptional()
   @IsInt()
   sortOrder?: number;
@@ -280,6 +285,10 @@ export class UpdateBarberServiceDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  showOnSite?: boolean;
 
   @IsOptional()
   @IsInt()
