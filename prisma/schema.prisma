@@ -61,6 +61,7 @@ model Tenant {
   ingredients              Ingredient[]
   stockMovements           StockMovement[]
   menuPublicConfig         MenuPublicConfig?
+  restaurantSettings       RestaurantSettings?
   areas                    Area[]
   tables                   RestaurantTable[]
   orders                   Order[]
@@ -1330,6 +1331,69 @@ model ProductComboItem {
   @@map("product_combo_items")
 }
 
+// Promoción de restaurante: baja el precio de productos, combos o categorías
+// mientras está vigente. Fechas en día Colombia 'YYYY-MM-DD' (sin hora).
+// discountType: 'PERCENT' (1–100) | 'FIXED_PRICE' (precio final) | 'AMOUNT_OFF' (pesos menos).
+// weekdays: 0=domingo … 6=sábado; vacío = todos los días (solo Premium o override).
+// timeFrom/timeTo: franja horaria prevista para después; hoy no se usa.
+model Promotion {
+  id              String    @id @default(cuid())
+  tenantId        String
+  branchId        String?
+  name            String
+  isActive        Boolean   @default(true)
+  discountType    String
+  discountValue   Int
+  startsOn        String?
+  endsOn          String?
+  weekdays        Int[]     @default([])
+  timeFrom        String?
+  timeTo          String?
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  deletedAt       DateTime?
+
+  targets      PromotionTarget[]
+  conflictsAsA PromotionConflict[] @relation("ConflictA")
+  conflictsAsB PromotionConflict[] @relation("ConflictB")
+
+  @@index([tenantId, deletedAt])
+  @@map("promotions")
+}
+
+// A qué aplica una promoción: un producto (o combo) o una categoría entera.
+model PromotionTarget {
+  id          String    @id @default(cuid())
+  tenantId    String
+  promotionId String
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  productId   String?
+  categoryId  String?
+
+  @@index([promotionId])
+  @@index([tenantId])
+  @@map("promotion_targets")
+}
+
+// Qué se cobra cuando dos promociones coinciden en un producto. El par va
+// ordenado (promotionAId < promotionBId). resolution: 'KEEP_A' | 'KEEP_B' | 'BOTH'.
+model PromotionConflict {
+  id              String    @id @default(cuid())
+  tenantId        String
+  promotionAId    String
+  promotionA      Promotion @relation("ConflictA", fields: [promotionAId], references: [id], onDelete: Cascade)
+  promotionBId    String
+  promotionB      Promotion @relation("ConflictB", fields: [promotionBId], references: [id], onDelete: Cascade)
+  resolution      String
+  decidedByUserId String?
+  decidedAt       DateTime  @default(now())
+
+  @@unique([promotionAId, promotionBId])
+  @@index([tenantId])
+  @@map("promotion_conflicts")
+}
+
 // ─── Inventario ──────────────────────────────────────────────────────────────
 
 model Ingredient {
@@ -1620,6 +1684,11 @@ model OrderItem {
   // Combo: foto de sus componentes al venderlo, por UNA unidad del combo:
   // [{ productId, name, qty }]. null = producto normal.
   comboComponents Json?
+  // Promoción: precio normal en ese momento y qué promoción(es) aplicaron
+  // (si fueron varias, ids y nombres unidos). null = se vendió a precio normal.
+  listPriceCOP    Int?
+  promotionId     String?
+  promotionName   String?
   addedAt         DateTime @default(now())
 
   @@unique([orderId, lineKey])
@@ -1684,6 +1753,13 @@ model PaymentSplit {
   order    Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
   totalCOP Int
   paidAt   DateTime @default(now())
+
+  // Descuento manual en caja (F2B). totalCOP es lo cobrado NETO; los productos
+  // del pago suman totalCOP + discountCOP. discountPct es solo lo que se escribió.
+  discountCOP        Int      @default(0)
+  discountPct        Decimal? @db.Decimal(5, 2)
+  discountReason     String?
+  discountedByUserId String?
 
   contributions PaymentContribution[]
   items         PaymentSplitItem[]
@@ -2265,6 +2341,20 @@ enum OrderEventType {
   VOIDED
   // El dueño la contó en otro día (metadata: from, to). La hora del cobro no cambia.
   DAY_MOVED
+  // Descuento manual en caja (metadata: discountCOP, discountPct, reason, subtotal, total, priorDiscounts).
+  DISCOUNT_APPLIED
+}
+
+// Ajustes de caja del restaurante, por negocio. Una fila por tenant (se crea al
+// primer cambio). manualDiscountEnabled: el dueño activó el descuento en caja.
+model RestaurantSettings {
+  tenantId              String   @id
+  tenant                Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  manualDiscountEnabled Boolean  @default(false)
+  updatedByUserId       String?
+  updatedAt             DateTime @default(now()) @updatedAt
+
+  @@map("restaurant_settings")
 }
 
 // ─── Reclamos del cliente ─────────────────────────────────────────────────────

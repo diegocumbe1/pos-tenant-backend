@@ -4,8 +4,10 @@ import {
   PublicMenuController,
 } from './menu-public.controller';
 import { MenuPublicService } from './menu-public.service';
+import { PromotionsModule } from '../promotions/promotions.module';
 
 @Module({
+  imports: [PromotionsModule],
   controllers: [MenuPublicController, PublicMenuController],
   providers: [MenuPublicService],
   exports: [MenuPublicService],

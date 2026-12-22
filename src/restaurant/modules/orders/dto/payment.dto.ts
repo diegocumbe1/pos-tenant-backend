@@ -2,11 +2,14 @@ import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsIn,
+  IsNumber,
   IsInt,
   IsOptional,
   IsString,
   MaxLength,
+  Max,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -54,6 +57,41 @@ export class PaymentItemDto {
   priceCOP: number;
 }
 
+export const DISCOUNT_REASONS = [
+  'frequent',
+  'compensation',
+  'employee',
+  'negotiation',
+  'other',
+] as const;
+
+/** Descuento manual en caja (F2B). Lo que manda es amountCOP; pct es referencia. */
+export class PaymentDiscountDto {
+  @IsInt()
+  @Min(1)
+  amountCOP: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  pct?: number;
+
+  @IsIn(DISCOUNT_REASONS)
+  reason: (typeof DISCOUNT_REASONS)[number];
+
+  /** Obligatorio con reason = 'other'. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  reasonNote?: string;
+
+  /** El cajero vio el aviso "esta cuenta ya tiene descuentos" y confirmó. */
+  @IsOptional()
+  @IsBoolean()
+  confirmedPriorDiscounts?: boolean;
+}
+
 export class RegisterPaymentDto {
   @IsArray()
   @ArrayMinSize(1)
@@ -82,4 +120,10 @@ export class RegisterPaymentDto {
   @IsString()
   @MaxLength(200)
   note?: string;
+
+  // Descuento manual en caja: totalCOP = productos − amountCOP.
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => PaymentDiscountDto)
+  discount?: PaymentDiscountDto;
 }

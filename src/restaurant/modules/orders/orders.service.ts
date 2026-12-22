@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -18,6 +19,13 @@ import { RegisterPaymentDto } from './dto/payment.dto';
 import { VoidOrderDto } from './dto/void-order.dto';
 import { CancelKitchenTicketDto } from './dto/cancel-kitchen-ticket.dto';
 import { CancelOrderItemDto } from './dto/cancel-order-item.dto';
+import { PromotionsService } from '../promotions/promotions.service';
+import {
+  RestaurantSettingsService,
+  canApplyDiscount,
+} from '../restaurant-settings/restaurant-settings.service';
+import { PRICE_ROUNDING } from '../promotions/promotion-pricing';
+import type { PromotionPrice } from '../promotions/promotion-pricing';
 import { SERVICE_METHOD } from './service-payment';
 import {
   KITCHEN_TICKET_UPDATED,
@@ -72,6 +80,24 @@ type ProductWithComboComponents = Prisma.ProductGetPayload<{
   include: typeof COMBO_COMPONENTS_INCLUDE;
 }>;
 
+/** Descuento que ya traía la cuenta al aplicar uno en caja (promoción o combo). */
+type PriorDiscount = {
+  kind: 'promotion' | 'combo';
+  name: string;
+  promotionName: string | null;
+  qty: number;
+  /** Ahorro de la promoción; null en un combo (su ahorro ya va en su precio). */
+  savingCOP: number | null;
+};
+
+const DISCOUNT_REASON_LABELS: Record<string, string> = {
+  frequent: 'Cliente frecuente',
+  compensation: 'Compensación por demora o error',
+  employee: 'Empleado',
+  negotiation: 'Negociación',
+  other: 'Otro',
+};
+
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
@@ -84,6 +110,9 @@ export class OrdersService {
     private readonly printingDocs: PrintingDocumentService,
     private readonly receipts: ReceiptsService,
     private readonly notifications: NotificationDispatcherService,
+    // Opcional para que los tests que arman el servicio a mano no lo necesiten.
+    @Optional() private readonly promotions?: PromotionsService,
+    @Optional() private readonly restaurantSettings?: RestaurantSettingsService,
   ) {}
 
   async findAll(ctx: TenantContext, status = 'OPEN', tableId?: string) {
@@ -162,6 +191,7 @@ export class OrdersService {
     await this.assertCombosSellable(ctx, products);
 
     const productMap = new Map(products.map((p) => [p.id, p]));
+    const promoPrices = await this.promotionPrices(ctx, products);
 
     const order = await this.prisma.$transaction(async (tx) => {
       const newOrder = await tx.order.create({
@@ -183,6 +213,7 @@ export class OrdersService {
                     ...this.itemOptionData(
                       i,
                       productMap.get(i.productId)!.priceCOP,
+                      promoPrices.get(i.productId),
                     ),
                     comboComponents: this.comboSnapshot(
                       productMap.get(i.productId)!,
@@ -283,6 +314,7 @@ export class OrdersService {
     await this.assertCombosSellable(ctx, products);
 
     const productMap = new Map(products.map((p) => [p.id, p]));
+    const promoPrices = await this.promotionPrices(ctx, products);
 
     // Semántica aditiva/merge: el payload agrega líneas nuevas y actualiza la
     // cantidad de las que ya existen. Las líneas de la orden que NO vengan en
@@ -335,6 +367,7 @@ export class OrdersService {
             ...this.itemOptionData(
               item,
               productMap.get(item.productId)!.priceCOP,
+              promoPrices.get(item.productId),
             ),
             comboComponents: this.comboSnapshot(
               productMap.get(item.productId)!,
@@ -1098,22 +1131,30 @@ export class OrdersService {
       (sum, item) => sum + item.priceCOP * item.qty,
       0,
     );
-    if (totalItems !== dto.totalCOP) {
+    const discountCOP = dto.discount?.amountCOP ?? 0;
+    if (totalItems !== dto.totalCOP + discountCOP) {
       throw new UnprocessableEntityException(
-        'Payment items total must equal totalCOP',
+        discountCOP > 0
+          ? 'Los productos menos el descuento deben dar el total cobrado'
+          : 'Payment items total must equal totalCOP',
       );
     }
+    const discount = dto.discount
+      ? await this.validateManualDiscount(ctx, order, dto, totalItems)
+      : null;
 
     // Un pago mayor a lo que falta se aceptaba aquí y recién fallaba al cerrar,
-    // con el cobro ya registrado y la mesa trabada.
+    // con el cobro ya registrado y la mesa trabada. Lo pagado incluye los
+    // descuentos ya dados: también cubren productos.
     const paid = await this.prisma.paymentSplit.aggregate({
       where: { orderId: id, tenantId: ctx.tenantId },
-      _sum: { totalCOP: true },
+      _sum: { totalCOP: true, discountCOP: true },
     });
     const pendingCOP =
       order.items.reduce((sum, item) => sum + item.priceCOP * item.qty, 0) -
-      (paid._sum.totalCOP ?? 0);
-    if (dto.totalCOP > pendingCOP) {
+      (paid._sum.totalCOP ?? 0) -
+      (paid._sum.discountCOP ?? 0);
+    if (dto.totalCOP + discountCOP > pendingCOP) {
       const cop = (n: number) => `$${n.toLocaleString('es-CO')}`;
       throw new UnprocessableEntityException(
         `El cobro (${cop(dto.totalCOP)}) es mayor que lo que falta por pagar (${cop(Math.max(0, pendingCOP))}). Cierra la ventana de cobro y vuelve a abrirla.`,
@@ -1139,6 +1180,12 @@ export class OrdersService {
           tenantId: ctx.tenantId,
           orderId: id,
           totalCOP: dto.totalCOP,
+          ...(discount && {
+            discountCOP: discount.amountCOP,
+            discountPct: discount.pct,
+            discountReason: discount.reasonLabel,
+            discountedByUserId: ctx.userId,
+          }),
           contributions: {
             create: contributions,
           },
@@ -1182,10 +1229,35 @@ export class OrdersService {
             contributions,
             items,
             ...(paymentNote ? { paymentNote } : {}),
+            ...(discount ? { discountCOP: discount.amountCOP } : {}),
           },
         },
         tx,
       );
+      if (discount) {
+        // Traza: quién, cuánto, por qué y qué descuentos traía ya la cuenta.
+        await this.orderEvents.record(
+          {
+            tenantId: ctx.tenantId,
+            orderId: id,
+            actor: ctx,
+            type: OrderEventType.DISCOUNT_APPLIED,
+            note: discount.summary,
+            metadata: {
+              discountCOP: discount.amountCOP,
+              discountPct: discount.pct,
+              reason: discount.reason,
+              reasonLabel: discount.reasonLabel,
+              subtotalCOP: totalItems,
+              totalCOP: dto.totalCOP,
+              confirmedPriorDiscounts: discount.priorDiscounts.length > 0,
+              priorDiscounts:
+                discount.priorDiscounts as unknown as Prisma.InputJsonValue,
+            },
+          },
+          tx,
+        );
+      }
     }, ORDER_TX_OPTIONS);
 
     this.events.emit(TABLE_UPDATED, {
@@ -1211,12 +1283,18 @@ export class OrdersService {
       );
     }
 
+    // totalCOP de la orden = lo cobrado neto. Para cuadrar con los productos se
+    // suman también los descuentos de caja.
     const totalCOP = paymentSplits.reduce((sum, ps) => sum + ps.totalCOP, 0);
+    const discountedCOP = paymentSplits.reduce(
+      (sum, ps) => sum + (ps.discountCOP ?? 0),
+      0,
+    );
     const orderTotalCOP = order.items.reduce(
       (sum, item) => sum + item.priceCOP * item.qty,
       0,
     );
-    if (totalCOP !== orderTotalCOP) {
+    if (totalCOP + discountedCOP !== orderTotalCOP) {
       // Con los montos: sin ellos el cajero no puede saber si falta cobrar algo
       // o si a la orden se le sumó un ítem después del pago.
       const cop = (n: number) => `$${n.toLocaleString('es-CO')}`;
@@ -1616,6 +1694,111 @@ export class OrdersService {
       restoredStockMovements,
       cashRefunded,
       cashSessionClosed,
+    };
+  }
+
+  /**
+   * Descuento manual en caja (F2B): plan Premium + interruptor del dueño +
+   * permiso. Si la cuenta ya trae promociones o combos, exige que el cajero haya
+   * confirmado el aviso (409 ORDER_HAS_DISCOUNTS con el detalle si no).
+   */
+  private async validateManualDiscount(
+    ctx: TenantContext,
+    order: { items: Array<{ name: string; qty: number; priceCOP: number; listPriceCOP: number | null; promotionName: string | null; comboComponents: Prisma.JsonValue | null }> },
+    dto: RegisterPaymentDto,
+    subtotalCOP: number,
+  ) {
+    const discount = dto.discount!;
+    if (dto.contributions.some((c) => c.method === SERVICE_METHOD)) {
+      throw new UnprocessableEntityException(
+        'Un servicio ya vale $0: no lleva descuento.',
+      );
+    }
+    if (
+      !this.restaurantSettings ||
+      !(await this.restaurantSettings.discountAvailable(ctx.tenantId))
+    ) {
+      throw new ForbiddenException({
+        code: 'PLAN_FEATURE_NOT_INCLUDED',
+        feature: 'manualDiscount',
+        message:
+          'El descuento en caja no está activo: es del plan Premium y el dueño lo enciende en Ajustes.',
+      });
+    }
+    if (!canApplyDiscount(ctx)) {
+      throw new ForbiddenException(
+        'Solo el dueño o quien tenga permiso puede aplicar descuentos.',
+      );
+    }
+    // TODO(tope-por-rol): aquí iría el máximo de descuento por rol si se pide
+    // (un valor más en el rol; payment_splits no cambia). Hoy basta el permiso.
+    if (discount.amountCOP > subtotalCOP) {
+      throw new UnprocessableEntityException(
+        'El descuento no puede ser mayor que lo que se cobra.',
+      );
+    }
+    const step = PRICE_ROUNDING.COP;
+    if (dto.totalCOP % step !== 0) {
+      throw new UnprocessableEntityException(
+        `Con descuento, el total a cobrar debe quedar en múltiplos de $${step}.`,
+      );
+    }
+    if (discount.reason === 'other' && !discount.reasonNote?.trim()) {
+      throw new UnprocessableEntityException('Escribe el motivo del descuento.');
+    }
+
+    const priorDiscounts = order.items.flatMap((item): PriorDiscount[] => {
+      if (item.listPriceCOP != null && item.listPriceCOP > item.priceCOP) {
+        return [
+          {
+            kind: 'promotion',
+            name: item.name,
+            promotionName: item.promotionName,
+            qty: item.qty,
+            savingCOP: (item.listPriceCOP - item.priceCOP) * item.qty,
+          },
+        ];
+      }
+      if (item.comboComponents != null) {
+        return [
+          { kind: 'combo', name: item.name, promotionName: null, qty: item.qty, savingCOP: null },
+        ];
+      }
+      return [];
+    });
+    if (priorDiscounts.length > 0 && !discount.confirmedPriorDiscounts) {
+      throw new ConflictException({
+        code: 'ORDER_HAS_DISCOUNTS',
+        message: 'Esta cuenta ya tiene descuentos. Confirma si quieres agregar uno más.',
+        priorDiscounts,
+      });
+    }
+
+    const reasonLabel =
+      discount.reason === 'other'
+        ? discount.reasonNote!.trim()
+        : DISCOUNT_REASON_LABELS[discount.reason];
+    const pct =
+      discount.pct ?? Math.round((discount.amountCOP / subtotalCOP) * 10_000) / 100;
+    const cop = (n: number) => `$${n.toLocaleString('es-CO')}`;
+    const priorSaving = priorDiscounts.reduce((sum, d) => sum + (d.savingCOP ?? 0), 0);
+    const summary = [
+      `Descuento de ${cop(discount.amountCOP)} (${pct.toLocaleString('es-CO')} %)`,
+      reasonLabel,
+      priorDiscounts.length > 0
+        ? `ya tenía ${priorDiscounts.map((d) => (d.kind === 'combo' ? `combo ${d.name}` : `${d.promotionName ?? 'promoción'}`)).join(', ')}${priorSaving > 0 ? ` −${cop(priorSaving)}` : ''}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return {
+      amountCOP: discount.amountCOP,
+      pct,
+      reason: discount.reason,
+      reasonLabel,
+      priorDiscounts,
+      summary,
     };
   }
 
@@ -2152,16 +2335,50 @@ export class OrdersService {
     }
   }
 
-  // Datos de opciones + precio a persistir para un ítem. El precio nunca baja del
-  // maestro del producto; sí admite recargos de opciones que envía el frontend.
-  private itemOptionData(item: OrderItemDto, masterPriceCOP: number) {
+  /**
+   * Precio con promoción de los productos de las líneas nuevas. Se calcula aquí,
+   * no se confía en el que manda el POS: el frontend solo lo muestra.
+   */
+  private async promotionPrices(
+    ctx: TenantContext,
+    products: { id: string; categoryId: string | null; priceCOP: number }[],
+  ): Promise<Map<string, PromotionPrice>> {
+    if (!this.promotions || products.length === 0) return new Map();
+    const context = await this.promotions.pricingContext(
+      ctx.tenantId,
+      ctx.branchId,
+    );
+    return this.promotions.priceProducts(context, products);
+  }
+
+  // Datos de opciones + precio a persistir para un ítem.
+  // - Sin promoción: el precio nunca baja del maestro del producto; sí admite
+  //   recargos de opciones que envía el frontend.
+  // - Con promoción: precio de la promoción + recargos positivos de las opciones,
+  //   y la línea guarda el precio normal y qué promoción aplicó.
+  private itemOptionData(
+    item: OrderItemDto,
+    masterPriceCOP: number,
+    promo?: PromotionPrice,
+  ) {
     const notes = item.notes?.trim();
     const additions =
       item.additions?.map((a) => a.trim()).filter(Boolean) ?? [];
     const modifiers = item.modifiers ?? [];
+    const surchargeCOP = modifiers.reduce(
+      (sum, m) => sum + Math.max(0, Math.round(m.priceDeltaCOP ?? 0)),
+      0,
+    );
     return {
       lineKey: this.lineKeyOf(item),
-      priceCOP: Math.max(masterPriceCOP, item.priceCOP ?? masterPriceCOP),
+      priceCOP: promo
+        ? promo.priceCOP + surchargeCOP
+        : Math.max(masterPriceCOP, item.priceCOP ?? masterPriceCOP),
+      listPriceCOP: promo ? masterPriceCOP : null,
+      promotionId: promo ? promo.applied.map((p) => p.id).join(',') : null,
+      promotionName: promo
+        ? promo.applied.map((p) => p.name).join(' + ')
+        : null,
       notes: notes && notes.length > 0 ? notes : null,
       additions: additions.length > 0 ? additions : Prisma.DbNull,
       modifiers:

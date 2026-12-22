@@ -3,9 +3,12 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { PromotionsService } from '../promotions/promotions.service';
+import type { PromotionPrice } from '../promotions/promotion-pricing';
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
@@ -39,7 +42,10 @@ type ProductWithComboItems = Prisma.ProductGetPayload<{
 
 @Injectable()
 export class ProductsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly promotions?: PromotionsService,
+  ) {}
 
   async findAll(ctx: TenantContext) {
     const [rows, categories] = await Promise.all([
@@ -70,9 +76,32 @@ export class ProductsService {
     // consulta el plan cuando hay combos, para no sumar una query a todos.
     const hasCombos = rows.some((p) => p.kind === PRODUCT_KIND.COMBO);
     const combosAllowed = hasCombos ? await this.combosAllowed(ctx) : true;
-    const products = rows
-      .filter((p) => combosAllowed || p.kind !== PRODUCT_KIND.COMBO)
-      .map((p) => this.toDto(p));
+    const visible = rows.filter(
+      (p) => combosAllowed || p.kind !== PRODUCT_KIND.COMBO,
+    );
+
+    // Precio de hoy con promoción, calculado aquí para que el POS cobre lo mismo
+    // que el backend guarda al agregar la línea. `priceCOP` sigue siendo el normal.
+    const promoPrices = this.promotions
+      ? this.promotions.priceProducts(
+          await this.promotions.pricingContext(ctx.tenantId, ctx.branchId),
+          visible,
+        )
+      : new Map<string, PromotionPrice>();
+
+    const products = visible.map((p) => {
+      const promo = promoPrices.get(p.id);
+      return {
+        ...this.toDto(p),
+        promotion: promo
+          ? {
+              priceCOP: promo.priceCOP,
+              ids: promo.applied.map((a) => a.id),
+              name: promo.applied.map((a) => a.name).join(' + '),
+            }
+          : null,
+      };
+    });
 
     return { products, categories };
   }

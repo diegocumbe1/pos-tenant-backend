@@ -13,6 +13,8 @@ import { ReceiptsModule } from './modules/receipts/receipts.module';
 import { SalesModule } from './modules/sales/sales.module';
 import { CashSessionsModule } from './modules/cash-sessions/cash-sessions.module';
 import { PosStateModule } from './modules/pos-state/pos-state.module';
+import { PromotionsModule } from './modules/promotions/promotions.module';
+import { RestaurantSettingsModule } from './modules/restaurant-settings/restaurant-settings.module';
 
 @Module({
   imports: [
@@ -30,6 +32,8 @@ import { PosStateModule } from './modules/pos-state/pos-state.module';
     SalesModule,
     CashSessionsModule,
     PosStateModule,
+    PromotionsModule,
+    RestaurantSettingsModule,
   ],
 })
 export class RestaurantModule {}

@@ -11,6 +11,7 @@ import {
 } from '../../../platform/plans/plan-features';
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { PromotionsService } from '../promotions/promotions.service';
 import {
   MenuPublicThemeDto,
   PublishMenuPublicConfigDto,
@@ -25,11 +26,17 @@ const RESERVED_SLUGS = new Set([
   'login',
   'dashboard',
   'app',
+  // Páginas de la app bajo /menu/ (frontend: providers/AppProviders.tsx).
+  'ingredients',
+  'promotions',
 ]);
 
 @Injectable()
 export class MenuPublicService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly promotions: PromotionsService,
+  ) {}
 
   async getConfig(ctx: TenantContext) {
     const config = await this.ensureConfig(ctx.tenantId, ctx.branchId);
@@ -159,10 +166,15 @@ export class MenuPublicService {
       .map((p) => ({
         ...p,
         isAvailable:
-          p.isAvailable &&
-          p.comboItems.every((c) => c.component.isAvailable),
+          p.isAvailable && p.comboItems.every((c) => c.component.isAvailable),
       }))
       .filter((p) => config.showUnavailable || p.isAvailable);
+
+    // Promociones de hoy: la carta muestra el precio normal tachado.
+    const promoPrices = this.promotions.priceProducts(
+      await this.promotions.pricingContext(config.tenantId, branchId),
+      visibleProducts,
+    );
 
     const categoryRank = new Map(
       config.categoryOrder.map((id, index) => [id, index]),
@@ -205,7 +217,14 @@ export class MenuPublicService {
           categoryId: product.categoryId,
           name: product.name,
           description: config.showDescription ? product.description : null,
-          priceCOP: product.priceCOP,
+          priceCOP: promoPrices.get(product.id)?.priceCOP ?? product.priceCOP,
+          // Precio normal cuando hay promoción hoy; null si no la hay.
+          listPriceCOP: promoPrices.has(product.id) ? product.priceCOP : null,
+          promotionName:
+            promoPrices
+              .get(product.id)
+              ?.applied.map((p) => p.name)
+              .join(' + ') ?? null,
           emoji: product.emoji,
           imageUrls: config.showImages ? product.imageUrls : [],
           isAvailable: product.isAvailable,
