@@ -335,7 +335,24 @@ export function splitBase(
   return { cashCOP, moves };
 }
 
-/** Saldo de cada cuenta hoy: lo último contado más lo que se movió después. */
+/** De qué está hecho el saldo de una cuenta: contado + entradas − salidas ± traslados. */
+export interface AccountBalanceDetail {
+  countedCOP: number;
+  /** Ventas cobradas por el medio de la cuenta (o asignadas a ella). */
+  salesInCOP: number;
+  /** Otras entradas: aportes, préstamos. */
+  otherInCOP: number;
+  /** Gastos, devoluciones y retiros que salieron de la cuenta. */
+  outCOP: number;
+  /** Traslados: lo que llegó menos lo que salió hacia otra cuenta. */
+  transfersNetCOP: number;
+}
+
+/**
+ * Saldo de cada cuenta hoy: lo último contado más lo que se movió después.
+ * "Después" va por la FECHA del movimiento, no por cuándo se anotó: un gasto
+ * anotado tarde pero fechado después del último conteo también se resta.
+ */
 export function currentBalances(
   last: ChainEntry | null,
   rows: CashMovement[],
@@ -352,13 +369,37 @@ export function currentBalances(
     sinceTransfers,
     accounts,
   );
+  const details = new Map<string, AccountBalanceDetail>();
+  for (const account of accounts) {
+    details.set(account.id, {
+      countedCOP:
+        last.lines.find((l) => l.accountId === account.id)?.countedCOP ?? 0,
+      salesInCOP: 0,
+      otherInCOP: 0,
+      outCOP: 0,
+      transfersNetCOP: 0,
+    });
+  }
+  for (const row of since) {
+    if (row.outsideBusiness) continue;
+    const detail = details.get(rowAccount(row, accounts) ?? '');
+    if (!detail) continue;
+    if (row.direction === 'OUT') detail.outCOP += row.amountCOP;
+    else if (row.origin === 'SALES') detail.salesInCOP += row.amountCOP;
+    else detail.otherInCOP += row.amountCOP;
+  }
+  for (const t of sinceTransfers) {
+    const from = details.get(t.fromAccountId);
+    const to = details.get(t.toAccountId);
+    if (from) from.transfersNetCOP -= t.amountCOP;
+    if (to) to.transfersNetCOP += t.amountCOP;
+  }
   const balances = new Map<string, number>();
   for (const account of accounts) {
-    const counted =
-      last.lines.find((l) => l.accountId === account.id)?.countedCOP ?? 0;
+    const counted = details.get(account.id)!.countedCOP;
     balances.set(account.id, counted + (byAccount.get(account.id) ?? 0));
   }
-  return { balances, unassignedNetCOP };
+  return { balances, details, unassignedNetCOP };
 }
 
 export interface DayBreakdown {

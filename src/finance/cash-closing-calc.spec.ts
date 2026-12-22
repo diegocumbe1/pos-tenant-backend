@@ -237,6 +237,65 @@ describe('cierre de caja', () => {
     expect(now?.balances.get('cash')).toBe(97_000);
     expect(now?.balances.get('bank')).toBe(5_000);
   });
+
+  it('el desglose por cuenta suma al saldo y resta el gasto de su bolsillo', () => {
+    const rows = [
+      sale('2026-11-01', 100_000),
+      sale('2026-11-05', 50_000),
+      sale('2026-11-05', 80_000, 'TRANSFER'),
+      expense('2026-11-05', 20_000, { moneyAccountId: 'cash' }),
+      expense('2026-11-06', 30_000, { moneyAccountId: 'bank' }),
+      expense('2026-11-06', 5_000),
+    ];
+    const transfers = [
+      {
+        fromAccountId: 'cash',
+        toAccountId: 'bank',
+        amountCOP: 10_000,
+        occurredAt: at('2026-11-06'),
+      },
+    ];
+    const chain = computeChain(
+      [closing('c1', '2026-11-03', 90_000, 5_000)],
+      rows,
+      transfers,
+      accounts,
+    );
+    const now = currentBalances(chain[0], rows, transfers, accounts)!;
+    expect(now.details.get('cash')).toEqual({
+      countedCOP: 90_000,
+      salesInCOP: 50_000,
+      otherInCOP: 0,
+      outCOP: 20_000,
+      transfersNetCOP: -10_000,
+    });
+    expect(now.balances.get('cash')).toBe(110_000);
+    expect(now.details.get('bank')).toEqual({
+      countedCOP: 5_000,
+      salesInCOP: 80_000,
+      otherInCOP: 0,
+      outCOP: 30_000,
+      transfersNetCOP: 10_000,
+    });
+    expect(now.balances.get('bank')).toBe(65_000);
+    // El gasto sin cuenta no se le resta a ningún bolsillo.
+    expect(now.unassignedNetCOP).toBe(-5_000);
+  });
+
+  it('un gasto anotado tarde con fecha posterior al conteo se resta de su cuenta', () => {
+    const before = [sale('2026-11-01', 100_000)];
+    const chain = computeChain(
+      [closing('c1', '2026-11-03', 100_000, 0)],
+      before,
+      [],
+      accounts,
+    );
+    // Se anotó días después del cierre, pero con fecha del 4.
+    const rows = [...before, expense('2026-11-04', 15_000, { moneyAccountId: 'cash' })];
+    const now = currentBalances(chain[0], rows, [], accounts)!;
+    expect(now.balances.get('cash')).toBe(85_000);
+    expect(now.details.get('cash')?.outCOP).toBe(15_000);
+  });
 });
 
 describe('histórico por mes', () => {

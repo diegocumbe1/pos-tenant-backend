@@ -392,6 +392,8 @@ export class CashClosingsService {
         defaultForMethods: a.defaultForMethods,
         isActive: a.isActive,
         balanceCOP: now?.balances.get(a.id) ?? null,
+        /** De qué está hecho el saldo desde el último conteo (Flujo de caja). */
+        balanceDetail: now?.details.get(a.id) ?? null,
       })),
       closings: [...chain].reverse().map((entry) => ({
         ...this.entryDto(entry, assumed),
