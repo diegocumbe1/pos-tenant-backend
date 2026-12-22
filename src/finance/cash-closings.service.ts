@@ -21,6 +21,7 @@ import {
   closingHints,
   collectedByMethod,
   computeChain,
+  accountsByDay,
   currentBalances,
   dailyBreakdown,
   monthlyHistory,
@@ -328,6 +329,43 @@ export class CashClosingsService {
       baseCOP: baseCOP ?? null,
       storedCOP: stored.reduce((s, t) => s + t.amountCOP, 0),
       storeAccountId: stored[0]?.toAccountId ?? null,
+    };
+  }
+
+  /**
+   * Cuánto había en cada cuenta al final de cada día del rango, lo que se movió
+   * ese día y los cierres que se hicieron. Para Flujo de caja.
+   */
+  async accountsByDay(ctx: TenantContext, from: string, to: string) {
+    if (from > to) [from, to] = [to, from];
+    const today = calendarDayCO(new Date());
+    if (to > today) to = today;
+    // Tope: un año de días, del más reciente hacia atrás.
+    const days: string[] = [];
+    for (
+      let d = to;
+      d >= from && days.length < 366;
+      d = addCalendarDaysCO(d, -1)
+    ) {
+      days.push(d);
+    }
+    const accounts = await this.accounts(ctx);
+    const { chain, rows, transfers } = await this.loadChain(ctx, accounts);
+    return {
+      firstClosingDay: chain[0]?.day ?? null,
+      accounts: accounts.map((a) => ({
+        id: a.id,
+        name: a.name,
+        type: a.type,
+        isActive: a.isActive,
+      })),
+      days: accountsByDay(days, chain, rows, transfers, accounts).map((d) => ({
+        ...d,
+        closings: d.closings.map((c) => ({
+          ...c,
+          closedAt: c.closedAt.toISOString(),
+        })),
+      })),
     };
   }
 

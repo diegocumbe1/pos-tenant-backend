@@ -224,3 +224,12 @@ export class AssignAccountDto {
   @MaxLength(40)
   moneyAccountId!: string;
 }
+
+/** Rango de días para ver cuánto había en cada cuenta al final de cada uno. */
+export class AccountsByDayQueryDto {
+  @Matches(DAY)
+  from!: string;
+
+  @Matches(DAY)
+  to!: string;
+}

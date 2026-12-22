@@ -1,4 +1,5 @@
 import {
+  accountsByDay,
   collectedByMethod,
   closingHints,
   balanceFromSalesIn,
@@ -291,10 +292,55 @@ describe('cierre de caja', () => {
       accounts,
     );
     // Se anotó días después del cierre, pero con fecha del 4.
-    const rows = [...before, expense('2026-11-04', 15_000, { moneyAccountId: 'cash' })];
+    const rows = [
+      ...before,
+      expense('2026-11-04', 15_000, { moneyAccountId: 'cash' }),
+    ];
     const now = currentBalances(chain[0], rows, [], accounts)!;
     expect(now.balances.get('cash')).toBe(85_000);
     expect(now.details.get('cash')?.outCOP).toBe(15_000);
+  });
+});
+
+describe('cuentas día por día', () => {
+  it('saldo al final de cada día, lo movido ese día y su cierre', () => {
+    const rows = [
+      sale('2026-11-01', 100_000),
+      sale('2026-11-04', 40_000),
+      sale('2026-11-04', 60_000, 'TRANSFER'),
+      expense('2026-11-04', 15_000, { moneyAccountId: 'cash' }),
+      expense('2026-11-05', 5_000, { moneyAccountId: 'bank' }),
+      expense('2026-11-05', 2_000),
+    ];
+    const chain = computeChain(
+      [closing('c1', '2026-11-03', 100_000, 0)],
+      rows,
+      [],
+      accounts,
+    );
+    const [d5, d4, d3, d2] = accountsByDay(
+      ['2026-11-05', '2026-11-04', '2026-11-03', '2026-11-02'],
+      chain,
+      rows,
+      [],
+      accounts,
+    );
+    // Antes del primer cierre no se sabe cuánto había.
+    expect(d2.accounts[0].balanceCOP).toBeNull();
+    // El día del cierre: lo contado.
+    expect(d3.accounts.map((a) => a.balanceCOP)).toEqual([100_000, 0]);
+    expect(d3.closings).toHaveLength(1);
+    expect(d3.closings[0].countedTotalCOP).toBe(100_000);
+    // Día 4: efectivo 100 + 40 − 15; banco 0 + 60.
+    expect(d4.accounts.map((a) => a.balanceCOP)).toEqual([125_000, 60_000]);
+    expect(d4.accounts[0]).toMatchObject({
+      salesInCOP: 40_000,
+      outCOP: 15_000,
+    });
+    expect(d4.closings).toHaveLength(0);
+    // Día 5: banco − 5; el gasto sin cuenta no toca ningún bolsillo.
+    expect(d5.accounts.map((a) => a.balanceCOP)).toEqual([125_000, 55_000]);
+    expect(d5.unassignedNetCOP).toBe(-2_000);
   });
 });
 

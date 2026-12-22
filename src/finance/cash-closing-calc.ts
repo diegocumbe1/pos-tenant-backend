@@ -1,5 +1,14 @@
-import { calendarDayCO, dayEndCO } from '../common/date.util';
-import { businessDayOf, covers, isDateOnly } from './closing-window';
+import {
+  addCalendarDaysCO,
+  calendarDayCO,
+  dayEndCO,
+} from '../common/date.util';
+import {
+  businessDayEnd,
+  businessDayOf,
+  covers,
+  isDateOnly,
+} from './closing-window';
 import type { CashMovement } from './finance.service';
 
 /**
@@ -348,6 +357,143 @@ export interface AccountBalanceDetail {
   transfersNetCOP: number;
 }
 
+export type AccountMoves = Omit<AccountBalanceDetail, 'countedCOP'>;
+
+/** Entradas, salidas y traslados de cada cuenta en unas filas. */
+function movesByAccount(
+  rows: CashMovement[],
+  transfers: TransferInput[],
+  accounts: ClosingAccount[],
+): Map<string, AccountMoves> {
+  const moves = new Map<string, AccountMoves>(
+    accounts.map((a) => [
+      a.id,
+      { salesInCOP: 0, otherInCOP: 0, outCOP: 0, transfersNetCOP: 0 },
+    ]),
+  );
+  for (const row of rows) {
+    if (row.outsideBusiness) continue;
+    const m = moves.get(rowAccount(row, accounts) ?? '');
+    if (!m) continue;
+    if (row.direction === 'OUT') m.outCOP += row.amountCOP;
+    else if (row.origin === 'SALES') m.salesInCOP += row.amountCOP;
+    else m.otherInCOP += row.amountCOP;
+  }
+  for (const t of transfers) {
+    const from = moves.get(t.fromAccountId);
+    const to = moves.get(t.toAccountId);
+    if (from) from.transfersNetCOP -= t.amountCOP;
+    if (to) to.transfersNetCOP += t.amountCOP;
+  }
+  return moves;
+}
+
+export interface AccountsDay {
+  day: string;
+  accounts: Array<
+    AccountMoves & {
+      accountId: string;
+      /** Saldo al final del día; null si todavía no había ningún cierre. */
+      balanceCOP: number | null;
+    }
+  >;
+  /** Lo que se movió ese día sin decir de qué cuenta. */
+  unassignedNetCOP: number;
+  /** Los cierres que se hicieron ese día, en orden. */
+  closings: Array<{
+    id: string;
+    closedAt: Date;
+    kind: string;
+    countedTotalCOP: number;
+    expectedTotalCOP: number;
+    differenceCOP: number;
+    lines: Array<{
+      accountId: string;
+      countedCOP: number;
+      expectedCOP: number | null;
+      differenceCOP: number | null;
+    }>;
+  }>;
+}
+
+/**
+ * Cuánto había en cada cuenta al final de cada día: lo contado en el último
+ * cierre hecho hasta ese día, más lo que se movió después hasta el cierre del
+ * día del negocio (5 a. m. del siguiente). Igual que el saldo de hoy, pero
+ * congelado en cada fecha.
+ */
+export function accountsByDay(
+  days: string[],
+  chain: ChainEntry[],
+  rows: CashMovement[],
+  transfers: TransferInput[],
+  accounts: ClosingAccount[],
+): AccountsDay[] {
+  const base = rows.filter((r) => r.origin !== 'RECONCILIATION');
+  const endOf = (day: string) => ({ day, closedAt: businessDayEnd(day) });
+  return days.map((day) => {
+    const end = endOf(day);
+    const prevEnd = endOf(addCalendarDaysCO(day, -1));
+    const inDay = (at: Date) => covers(end, at) && !covers(prevEnd, at);
+    const dayRows = base.filter((r) => inDay(r.at));
+    const dayTransfers = transfers.filter((t) => inDay(t.occurredAt));
+    const dayMoves = movesByAccount(dayRows, dayTransfers, accounts);
+    const unassignedNetCOP = netByAccount(
+      dayRows,
+      [],
+      accounts,
+    ).unassignedNetCOP;
+
+    const last =
+      [...chain]
+        .reverse()
+        .find((e) => e.closedAt.getTime() <= end.closedAt.getTime()) ?? null;
+    let balances: Map<string, number> | null = null;
+    if (last) {
+      const since = base.filter(
+        (r) => !covers(last, r.at) && covers(end, r.at),
+      );
+      const sinceTransfers = transfers.filter(
+        (t) => !covers(last, t.occurredAt) && covers(end, t.occurredAt),
+      );
+      const { byAccount } = netByAccount(since, sinceTransfers, accounts);
+      balances = new Map(
+        accounts.map((a) => [
+          a.id,
+          (last.lines.find((l) => l.accountId === a.id)?.countedCOP ?? 0) +
+            (byAccount.get(a.id) ?? 0),
+        ]),
+      );
+    }
+
+    return {
+      day,
+      accounts: accounts.map((a) => ({
+        accountId: a.id,
+        balanceCOP: balances?.get(a.id) ?? null,
+        ...dayMoves.get(a.id)!,
+      })),
+      unassignedNetCOP,
+      closings: chain
+        .filter((e) => e.day === day)
+        .map((e) => ({
+          id: e.id,
+          closedAt: e.closedAt,
+          kind: e.kind,
+          countedTotalCOP: e.countedTotalCOP,
+          expectedTotalCOP: e.expectedTotalCOP,
+          differenceCOP: e.differenceCOP,
+          lines: e.lines.map((l) => ({
+            accountId: l.accountId,
+            countedCOP: l.countedCOP,
+            expectedCOP: l.expectedCOP,
+            differenceCOP: l.differenceCOP,
+          })),
+        })),
+    };
+  });
+}
+
 /**
  * Saldo de cada cuenta hoy: lo último contado más lo que se movió después.
  * "Después" va por la FECHA del movimiento, no por cuándo se anotó: un gasto
@@ -370,29 +516,13 @@ export function currentBalances(
     accounts,
   );
   const details = new Map<string, AccountBalanceDetail>();
+  const moves = movesByAccount(since, sinceTransfers, accounts);
   for (const account of accounts) {
     details.set(account.id, {
       countedCOP:
         last.lines.find((l) => l.accountId === account.id)?.countedCOP ?? 0,
-      salesInCOP: 0,
-      otherInCOP: 0,
-      outCOP: 0,
-      transfersNetCOP: 0,
+      ...moves.get(account.id)!,
     });
-  }
-  for (const row of since) {
-    if (row.outsideBusiness) continue;
-    const detail = details.get(rowAccount(row, accounts) ?? '');
-    if (!detail) continue;
-    if (row.direction === 'OUT') detail.outCOP += row.amountCOP;
-    else if (row.origin === 'SALES') detail.salesInCOP += row.amountCOP;
-    else detail.otherInCOP += row.amountCOP;
-  }
-  for (const t of sinceTransfers) {
-    const from = details.get(t.fromAccountId);
-    const to = details.get(t.toAccountId);
-    if (from) from.transfersNetCOP -= t.amountCOP;
-    if (to) to.transfersNetCOP += t.amountCOP;
   }
   const balances = new Map<string, number>();
   for (const account of accounts) {

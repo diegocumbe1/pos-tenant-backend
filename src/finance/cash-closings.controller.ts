@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Put,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -28,6 +29,7 @@ import {
 import { TenantContext } from '../auth/types/tenant-context.interface';
 import { CashClosingsService } from './cash-closings.service';
 import {
+  AccountsByDayQueryDto,
   AssignAccountDto,
   ClosingPreviewDto,
   CreateClosingDto,
@@ -60,6 +62,18 @@ export class CashClosingsController {
   })
   overview(@CurrentTenant() ctx: TenantContext) {
     return this.cash.overview(ctx);
+  }
+
+  @Get('accounts-by-day')
+  @ApiOperation({
+    summary:
+      'Saldo de cada cuenta al final de cada día, lo movido ese día y sus cierres',
+  })
+  accountsByDay(
+    @CurrentTenant() ctx: TenantContext,
+    @Query() query: AccountsByDayQueryDto,
+  ) {
+    return this.cash.accountsByDay(ctx, query.from, query.to);
   }
 
   @Post('accounts')
