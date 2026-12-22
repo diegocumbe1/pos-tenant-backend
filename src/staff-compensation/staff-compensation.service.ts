@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { LedgerEntryType, Prisma, StaffLedgerEntry } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { addCalendarDaysCO, calendarDayCO } from '../common/date.util';
@@ -210,14 +214,31 @@ export class StaffCompensationService {
   }
 
   // ── Ledger ──────────────────────────────────────────────────────────────────
-  getLedger(ctx: TenantContext, query: LedgerQueryDto) {
-    return this.prisma.staffLedgerEntry.findMany({
+  async getLedger(ctx: TenantContext, query: LedgerQueryDto) {
+    const entries = await this.prisma.staffLedgerEntry.findMany({
       where: {
         tenantId: ctx.tenantId,
         ...(query.staffId ? { staffId: query.staffId } : {}),
         ...(query.period ? { period: query.period } : {}),
       },
       orderBy: { date: 'desc' },
+    });
+    // De qué cuenta salió vive en el gasto ligado: se devuelve con el movimiento.
+    const expenses = await this.prisma.expense.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        id: { in: entries.map((e) => payrollExpenseId(e.id)) },
+      },
+      select: { id: true, moneyAccountId: true, paidOutsideBusiness: true },
+    });
+    const byId = new Map(expenses.map((e) => [e.id, e]));
+    return entries.map((e) => {
+      const expense = byId.get(payrollExpenseId(e.id));
+      return {
+        ...e,
+        moneyAccountId: expense?.moneyAccountId ?? null,
+        paidOutsideBusiness: expense?.paidOutsideBusiness === true,
+      };
     });
   }
 
@@ -245,7 +266,7 @@ export class StaffCompensationService {
           note: dto.note ?? null,
         },
       });
-      await this.syncPayrollExpense(tx, ctx, entry);
+      await this.syncPayrollExpense(tx, ctx, entry, dto);
       return entry;
     });
   }
@@ -284,7 +305,7 @@ export class StaffCompensationService {
           ...(dto.date ? { date: ledgerDate(dto.date) } : {}),
         },
       });
-      await this.syncPayrollExpense(tx, ctx, entry);
+      await this.syncPayrollExpense(tx, ctx, entry, dto);
       return entry;
     });
   }
@@ -316,6 +337,7 @@ export class StaffCompensationService {
     tx: Prisma.TransactionClient,
     ctx: TenantContext,
     entry: StaffLedgerEntry,
+    source: PayrollMoneySource = {},
   ) {
     const branchId = entry.branchId ?? ctx.branchId;
     const id = payrollExpenseId(entry.id);
@@ -359,10 +381,17 @@ export class StaffCompensationService {
           .filter(Boolean)
           .join(' · ') || null,
     };
+    // De qué cuenta salió: lo que no se dice se conserva (pudo asignarse en Caja).
+    const account = await payrollAccountData(
+      tx,
+      branchId,
+      entry.tenantId,
+      source,
+    );
     await tx.expense.upsert({
       where: { id },
-      create: { id, ...data },
-      update: data,
+      create: { id, ...data, ...account },
+      update: { ...data, ...account },
     });
   }
 
@@ -408,4 +437,36 @@ export class StaffCompensationService {
     }
     return [...byStaff].map(([staffId, row]) => ({ staffId, period, ...row }));
   }
+}
+
+interface PayrollMoneySource {
+  moneyAccountId?: string | null;
+  paidOutsideBusiness?: boolean;
+}
+
+/**
+ * De dónde salió el pago de nómina, igual que en un gasto: una cuenta de la
+ * sede, "por fuera" (lo pagó el dueño), o nada si no se dijo (se conserva).
+ */
+async function payrollAccountData(
+  tx: Prisma.TransactionClient,
+  branchId: string,
+  tenantId: string,
+  source: PayrollMoneySource,
+): Promise<{
+  moneyAccountId?: string | null;
+  paidOutsideBusiness?: boolean | null;
+}> {
+  if (source.paidOutsideBusiness) {
+    return { moneyAccountId: null, paidOutsideBusiness: true };
+  }
+  if (source.moneyAccountId === undefined) return {};
+  if (source.moneyAccountId) {
+    const account = await tx.moneyAccount.findFirst({
+      where: { id: source.moneyAccountId, tenantId, branchId },
+      select: { id: true },
+    });
+    if (!account) throw new BadRequestException('Esa cuenta no existe');
+  }
+  return { moneyAccountId: source.moneyAccountId, paidOutsideBusiness: null };
 }

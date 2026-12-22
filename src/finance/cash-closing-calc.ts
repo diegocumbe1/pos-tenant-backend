@@ -399,6 +399,21 @@ export interface AccountsDay {
   >;
   /** Lo que se movió ese día sin decir de qué cuenta. */
   unassignedNetCOP: number;
+  /**
+   * Cada gasto, retiro o aporte del día y de dónde salió: el cuadre los lista
+   * por cuenta, aparte lo pagado por fuera y lo que nadie dijo.
+   */
+  items: Array<{
+    refId: string | null;
+    direction: 'IN' | 'OUT';
+    category: string;
+    label: string | null;
+    amountCOP: number;
+    /** null = sin decir de qué cuenta. */
+    accountId: string | null;
+    /** Lo pagó el dueño de su bolsillo: no resta de ninguna cuenta. */
+    outsideBusiness: boolean;
+  }>;
   /** Los cierres que se hicieron ese día, en orden. */
   closings: Array<{
     id: string;
@@ -414,6 +429,25 @@ export interface AccountsDay {
       differenceCOP: number | null;
     }>;
   }>;
+}
+
+/**
+ * Lo acumulado en cada cuenta desde el primer movimiento hasta el final de un
+ * día, sin ningún conteo: como arranca el primer cierre ("desde el inicio").
+ */
+export function balancesFromZero(
+  day: string,
+  rows: CashMovement[],
+  transfers: TransferInput[],
+  accounts: ClosingAccount[],
+): Map<string, number> {
+  const end = { day, closedAt: businessDayEnd(day) };
+  const { byAccount } = netByAccount(
+    rows.filter((r) => r.origin !== 'RECONCILIATION' && covers(end, r.at)),
+    transfers.filter((t) => covers(end, t.occurredAt)),
+    accounts,
+  );
+  return byAccount;
 }
 
 /**
@@ -474,6 +508,17 @@ export function accountsByDay(
         ...dayMoves.get(a.id)!,
       })),
       unassignedNetCOP,
+      items: dayRows
+        .filter((r) => r.origin !== 'SALES' || r.direction === 'OUT')
+        .map((r) => ({
+          refId: r.refId ?? null,
+          direction: r.direction,
+          category: r.category,
+          label: r.label ?? null,
+          amountCOP: r.amountCOP,
+          accountId: r.outsideBusiness ? null : rowAccount(r, accounts),
+          outsideBusiness: r.outsideBusiness === true,
+        })),
       closings: chain
         .filter((e) => e.day === day)
         .map((e) => ({

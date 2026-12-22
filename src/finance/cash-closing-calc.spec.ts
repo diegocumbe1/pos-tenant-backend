@@ -344,6 +344,50 @@ describe('cuentas día por día', () => {
   });
 });
 
+describe('cuadre: lo anotado tarde se sincroniza solo', () => {
+  const closings = [
+    closing('c1', '2026-11-03', 100_000, 0),
+    closing('c2', '2026-11-05', 120_000, 0),
+  ];
+  const base = [sale('2026-11-01', 100_000), sale('2026-11-04', 60_000)];
+
+  it('un gasto en efectivo anotado después explica el faltante del cierre', () => {
+    // Contaron 120 y Lynko esperaba 160: faltan 40.
+    const before = computeChain(closings, base, [], accounts);
+    expect(before[1].lines[0].differenceCOP).toBe(-40_000);
+    // Se anota el gasto que faltaba, en efectivo, con su fecha.
+    const rows = [
+      ...base,
+      expense('2026-11-04', 40_000, { moneyAccountId: 'cash', label: 'Hielo' }),
+    ];
+    const after = computeChain(closings, rows, [], accounts);
+    expect(after[1].lines[0].differenceCOP).toBe(0);
+    const [d4] = accountsByDay(['2026-11-04'], after, rows, [], accounts);
+    expect(d4.items).toEqual([
+      expect.objectContaining({
+        label: 'Hielo',
+        accountId: 'cash',
+        outsideBusiness: false,
+      }),
+    ]);
+  });
+
+  it('pagado del bolsillo del dueño se lista, pero no resta de ninguna cuenta', () => {
+    const rows = [
+      ...base,
+      expense('2026-11-04', 40_000, { outsideBusiness: true, label: 'Nómina' }),
+    ];
+    const chain = computeChain(closings, rows, [], accounts);
+    expect(chain[1].lines[0].differenceCOP).toBe(-40_000);
+    const [d4] = accountsByDay(['2026-11-04'], chain, rows, [], accounts);
+    expect(d4.accounts[0].outCOP).toBe(0);
+    expect(d4.items[0]).toMatchObject({
+      accountId: null,
+      outsideBusiness: true,
+    });
+  });
+});
+
 describe('histórico por mes', () => {
   it('septiembre correcto, octubre con faltante y %, noviembre en curso', () => {
     const chain = computeChain(

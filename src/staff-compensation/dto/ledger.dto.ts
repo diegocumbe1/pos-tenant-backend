@@ -1,5 +1,6 @@
 import { LedgerEntryType, PaymentMethod } from '@prisma/client';
 import {
+  IsBoolean,
   IsDateString,
   IsEnum,
   IsInt,
@@ -59,6 +60,17 @@ export class CreateLedgerEntryDto {
   @IsString()
   @MaxLength(300)
   note?: string;
+
+  /** De qué cuenta del negocio salió (Caja). null = sin decir. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  moneyAccountId?: string | null;
+
+  /** Lo pagó el dueño de su bolsillo: no tocó ninguna cuenta del negocio. */
+  @IsOptional()
+  @IsBoolean()
+  paidOutsideBusiness?: boolean;
 }
 
 /** Body de PATCH /staff/ledger/:id — corregir un movimiento ya registrado. */
@@ -95,6 +107,17 @@ export class UpdateLedgerEntryDto {
   @IsString()
   @MaxLength(300)
   note?: string | null;
+
+  /** De qué cuenta del negocio salió (Caja). null = sin decir. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  moneyAccountId?: string | null;
+
+  /** Lo pagó el dueño de su bolsillo: no tocó ninguna cuenta del negocio. */
+  @IsOptional()
+  @IsBoolean()
+  paidOutsideBusiness?: boolean;
 }
 
 /** Query de GET /staff/compensation/earnings. */

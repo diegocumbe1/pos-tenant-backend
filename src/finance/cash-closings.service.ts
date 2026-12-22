@@ -22,6 +22,7 @@ import {
   collectedByMethod,
   computeChain,
   accountsByDay,
+  balancesFromZero,
   currentBalances,
   dailyBreakdown,
   monthlyHistory,
@@ -351,8 +352,25 @@ export class CashClosingsService {
     }
     const accounts = await this.accounts(ctx);
     const { chain, rows, transfers } = await this.loadChain(ctx, accounts);
+    // Con cuánto arrancó el rango: el saldo al cerrar el día anterior. Sin un
+    // cierre antes, lo acumulado desde el inicio (como cuenta el primer cierre).
+    const dayBefore = addCalendarDaysCO(days[days.length - 1] ?? from, -1);
+    const [before] = accountsByDay(
+      [dayBefore],
+      chain,
+      rows,
+      transfers,
+      accounts,
+    );
+    const fromZero = balancesFromZero(dayBefore, rows, transfers, accounts);
     return {
       firstClosingDay: chain[0]?.day ?? null,
+      opening: before.accounts.map((a) => ({
+        accountId: a.accountId,
+        balanceCOP: a.balanceCOP ?? fromZero.get(a.accountId) ?? 0,
+        /** true = no hubo cierre antes: es lo calculado, nadie lo contó. */
+        calculated: a.balanceCOP === null,
+      })),
       accounts: accounts.map((a) => ({
         id: a.id,
         name: a.name,
