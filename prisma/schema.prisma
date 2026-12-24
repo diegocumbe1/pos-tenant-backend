@@ -4286,6 +4286,9 @@ model RetailCustomer {
   birthDay       Int?
   birthYear      Int?
   notes          String?
+  /// Qué % de cada venta se gana esta persona (vendedora, aliada). NULL = no gana.
+  /// ES EL ÚNICO SITIO donde vive: la bodega vinculada lo lee y lo edita aquí.
+  commissionPct  Float?
   // Agregados denormalizados para no recalcular el histórico en cada listado.
   totalSpentCOP  Int       @default(0)
   salesCount     Int       @default(0)
@@ -4294,8 +4297,9 @@ model RetailCustomer {
   updatedAt      DateTime  @updatedAt
   deletedAt      DateTime?
 
-  sales     RetailSale[]
-  shipments RetailShipment[]
+  sales       RetailSale[]
+  shipments   RetailShipment[]
+  commissions RetailSaleCommission[]
 
   @@unique([tenantId, phone])
   @@index([tenantId, branchId, deletedAt])
@@ -4540,12 +4544,16 @@ model RetailSale {
   voidedReason          String?
   createdAt             DateTime             @default(now())
 
-  items             RetailSaleItem[]
-  deliveries        RetailSaleDelivery[]
-  shipments         RetailShipmentSale[]
-  retailSaleReturns RetailSaleReturn[]
-  payments          RetailSalePayment[]
-  events            RetailSaleEvent[]
+  items               RetailSaleItem[]
+  deliveries          RetailSaleDelivery[]
+  shipments           RetailShipmentSale[]
+  retailSaleReturns   RetailSaleReturn[]
+  payments            RetailSalePayment[]
+  events              RetailSaleEvent[]
+  /// Lo que se gana el vendedor o la bodega por esta venta.
+  commission          RetailSaleCommission?
+  /// Ganancias (de esta u otra venta) descontadas del saldo de ESTA.
+  commissionDiscounts RetailCommissionDiscount[]
 
   @@unique([tenantId, code])
   @@index([tenantId, branchId, soldAt])
@@ -4928,6 +4936,57 @@ model RetailSalePaymentAllocation {
 }
 
 /**
+ * Lo que se gana un vendedor, aliado o bodega por UNA venta.
+ * Se congela: cambiar el % de la persona no reescribe ventas viejas. `standardCOP`
+ * es lo que daba el %, `agreedCOP` lo que de verdad se acordó (48.000 → 50.000).
+ * Lo descontado son sus `discounts`; lo que falta es lo pendiente.
+ */
+model RetailSaleCommission {
+  id              String         @id @default(cuid())
+  tenantId        String
+  branchId        String
+  saleId          String         @unique
+  sale            RetailSale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  customerId      String
+  customer        RetailCustomer @relation(fields: [customerId], references: [id])
+  beneficiaryName String
+  baseCOP         Int
+  standardPct     Float?
+  standardCOP     Int
+  agreedCOP       Int
+  note            String?
+  userId          String?
+  userName        String?
+  createdAt       DateTime       @default(now())
+
+  discounts RetailCommissionDiscount[]
+
+  @@index([tenantId, branchId, customerId])
+  @@map("retail_sale_commissions")
+}
+
+/**
+ * Ganancia descontada de lo que la persona debe. `saleId` es la venta a la que
+ * se le bajó el saldo: casi siempre la misma, u otra suya cuando no alcanzaba.
+ * El monto ya está DENTRO de `RetailSale.discountCOP` de esa venta.
+ */
+model RetailCommissionDiscount {
+  id           String               @id @default(cuid())
+  tenantId     String
+  commissionId String
+  commission   RetailSaleCommission @relation(fields: [commissionId], references: [id], onDelete: Cascade)
+  saleId       String
+  sale         RetailSale           @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  amountCOP    Int
+  createdAt    DateTime             @default(now())
+
+  @@index([commissionId])
+  @@index([saleId])
+  @@index([tenantId])
+  @@map("retail_commission_discounts")
+}
+
+/**
  * Qué le pasó a una venta, en orden. El histórico que el admin abre para
  * entender por qué un número es el que es.
  * POR QUÉ UNA TABLA Y NO LA NOTA DE LA VENTA. La nota es un campo de texto que
@@ -4987,6 +5046,7 @@ enum RetailSaleEventKind {
   VOIDED // se anuló la venta entera
   NOTE // una anotación a mano, sin más consecuencia
   COMMITMENT // compromiso de pago: se pactó, se cambió, se recordó, se cumplió o se canceló
+  COMMISSION // ganancia del vendedor: se aplicó, se descontó o se quitó
 }
 
 enum RetailCommitmentStatus {

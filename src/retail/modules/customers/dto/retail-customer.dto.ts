@@ -3,6 +3,7 @@ import {
   IsEmail,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   Max,
@@ -53,6 +54,17 @@ export class CreateRetailCustomerDto {
   @IsString()
   @MaxLength(500)
   notes?: string;
+
+  @ApiPropertyOptional({
+    example: 10,
+    nullable: true,
+    description: 'Qué % se gana de cada venta. null = no gana.',
+  })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(100)
+  commissionPct?: number | null;
 
   // Cumpleaños. Día y mes van juntos o no van; el año es opcional aparte. La
   // regla cruzada (que el 31 de abril no exista) la valida el servicio, porque

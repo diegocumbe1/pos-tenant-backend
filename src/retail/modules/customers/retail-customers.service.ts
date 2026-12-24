@@ -166,6 +166,7 @@ export class RetailCustomersService {
           address: dto.address?.trim() || null,
           city: dto.city?.trim() || null,
           notes: dto.notes,
+          commissionPct: dto.commissionPct,
           ...birthday,
         },
       });
@@ -202,6 +203,7 @@ export class RetailCustomersService {
           address: patchText(dto.address),
           city: patchText(dto.city),
           notes: patchText(dto.notes),
+          commissionPct: dto.commissionPct,
         },
       });
     } catch (error) {

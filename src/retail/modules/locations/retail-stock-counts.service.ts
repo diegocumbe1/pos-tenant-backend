@@ -16,6 +16,7 @@ import {
   applySignedDelta,
   ensureDefaultLocation,
 } from '../../shared/retail-stock-locations';
+import { RetailCommissionsService } from '../sales/retail-commissions.service';
 import { RetailSalesService } from '../sales/retail-sales.service';
 import {
   CloseRetailStockCountDto,
@@ -59,6 +60,7 @@ export class RetailStockCountsService {
     private readonly tenantHelper: RetailTenantHelper,
     private readonly locations: RetailLocationsService,
     private readonly sales: RetailSalesService,
+    private readonly commissions: RetailCommissionsService,
   ) {}
 
   private readonly txOptions = { timeout: 30_000 };
@@ -280,8 +282,8 @@ export class RetailStockCountsService {
   async get(ctx: TenantContext, countId: string) {
     const count = await this.findCount(ctx, countId);
     const mode = modeOf(count.location);
-    const tiers =
-      mode === 'ALLY' ? await this.tiersFor(ctx, count.location.allyTiers) : [];
+    const pricing = await this.pricingFor(ctx, count.location, mode);
+    const tiers = pricing.tiers;
     return {
       ...count,
       location: {
@@ -308,7 +310,7 @@ export class RetailStockCountsService {
               discountCOP: count.discountCOP,
               netCOP: count.netCOP,
             }
-          : summarize(count.lines, mode, tiers),
+          : summarize(count.lines, pricing.mode, tiers),
     };
   }
 
@@ -375,8 +377,7 @@ export class RetailStockCountsService {
     }
     const location = count.location;
     const mode = modeOf(location);
-    const tiers =
-      mode === 'ALLY' ? await this.tiersFor(ctx, location.allyTiers) : [];
+    const pricing = await this.pricingFor(ctx, location, mode);
 
     const balances = await this.prisma.retailStockBalance.findMany({
       where: { locationId: location.id },
@@ -392,13 +393,13 @@ export class RetailStockCountsService {
       ...line,
       expectedQty: currentOf(line),
     }));
-    const summary = summarize(lines, mode, tiers);
+    const summary = summarize(lines, pricing.mode, pricing.tiers);
     const frozen = {
       expectedUnits: summary.expectedUnits,
       countedUnits: summary.countedUnits,
       soldUnits: summary.soldUnits,
       soldValueCOP: summary.soldValueCOP,
-      discountPct: mode === 'ALLY' ? summary.discountPct : null,
+      discountPct: pricing.mode === 'ALLY' ? summary.discountPct : null,
       discountCOP: summary.discountCOP,
       netCOP: summary.netCOP,
     };
@@ -415,6 +416,11 @@ export class RetailStockCountsService {
       const customerId = opts.customerId
         ? await this.useCustomer(ctx, location, opts.customerId)
         : await this.ensureAllyCustomer(ctx, location);
+      // La ganancia es de quien lleva la bodega. Si la venta quedó a nombre de
+      // OTRO, no se le puede rebajar a ese: se anota aparte para su dueño.
+      const beneficiaryId = location.customerId ?? customerId;
+      const discountHere = customerId === beneficiaryId;
+      if (!discountHere) frozen.netCOP = summary.soldValueCOP;
       // Por defecto POR COBRAR, como en el mostrador cuando se fía. Pagada de
       // una vez, o con un abono, solo si quien cierra lo elige.
       const paid = opts.paymentStatus === 'PAID';
@@ -437,10 +443,10 @@ export class RetailStockCountsService {
               depositMethod: opts.depositMethod ?? 'CASH',
             }
           : {}),
-        discountCOP: summary.discountCOP,
+        discountCOP: discountHere ? summary.discountCOP : 0,
         note:
           `${mode === 'ALLY' ? 'Liquidación' : 'Venta'} de revista · ${location.name}` +
-          (summary.discountPct
+          (summary.discountPct && discountHere
             ? ` · descuento aliado ${summary.discountPct}%`
             : ''),
       });
@@ -449,6 +455,16 @@ export class RetailStockCountsService {
         where: { id: count.id },
         data: { settlementSaleId, ...frozen },
       });
+      if (summary.discountCOP > 0) {
+        await this.commissions.registerFromCount(ctx, {
+          saleId: sale.id,
+          customerId: beneficiaryId,
+          baseCOP: summary.soldValueCOP,
+          pct: summary.discountPct,
+          amountCOP: summary.discountCOP,
+          alreadyDiscounted: discountHere,
+        });
+      }
     }
 
     await this.prisma.$transaction(async (tx) => {
@@ -879,6 +895,35 @@ export class RetailStockCountsService {
       data: { settlementSaleId: sale.id },
     });
     return { ...result, linked: true, fixed: Boolean(dto.fixInventory) };
+  }
+
+  /**
+   * Con qué se calcula la ganancia de esta bodega. El % de la ficha del cliente
+   * manda sobre las escalas, y vale también en exhibición: ahí igual se vende.
+   */
+  private async pricingFor(
+    ctx: TenantContext,
+    location: { customerId: string | null; allyTiers: Prisma.JsonValue | null },
+    mode: CountMode,
+  ): Promise<{ mode: CountMode; tiers: AllyTier[] }> {
+    if (mode === 'PRINCIPAL') return { mode, tiers: [] };
+    const customer = location.customerId
+      ? await this.prisma.retailCustomer.findFirst({
+          where: { id: location.customerId, deletedAt: null },
+          select: { commissionPct: true },
+        })
+      : null;
+    if (customer?.commissionPct) {
+      return {
+        mode: 'ALLY',
+        tiers: [{ aboveCOP: 0, pct: customer.commissionPct }],
+      };
+    }
+    return {
+      mode,
+      tiers:
+        mode === 'ALLY' ? await this.tiersFor(ctx, location.allyTiers) : [],
+    };
   }
 
   /** Las del aliado si tiene propias; si no, las de la tienda. */

@@ -120,6 +120,27 @@ export class CreateRetailLocationDto {
   @ValidateNested({ each: true })
   @Type(() => AllyTierDto)
   allyTiers?: AllyTierDto[] | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Ficha del cliente dueño de esta bodega. null = desvincular.',
+  })
+  @IsOptional()
+  @IsString()
+  customerId?: string | null;
+
+  @ApiPropertyOptional({
+    example: 10,
+    nullable: true,
+    description:
+      'Qué % gana de cada venta. Se guarda en la ficha del cliente vinculado; ' +
+      'si no hay, se busca por teléfono o nombre, o se crea.',
+  })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(100)
+  commissionPct?: number | null;
 }
 
 export class UpdateRetailLocationDto {
@@ -190,6 +211,27 @@ export class UpdateRetailLocationDto {
   @ValidateNested({ each: true })
   @Type(() => AllyTierDto)
   allyTiers?: AllyTierDto[] | null;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Ficha del cliente dueño de esta bodega. null = desvincular.',
+  })
+  @IsOptional()
+  @IsString()
+  customerId?: string | null;
+
+  @ApiPropertyOptional({
+    example: 10,
+    nullable: true,
+    description:
+      'Qué % gana de cada venta. Se guarda en la ficha del cliente vinculado; ' +
+      'si no hay, se busca por teléfono o nombre, o se crea.',
+  })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(100)
+  commissionPct?: number | null;
 
   @ApiPropertyOptional({ example: 1 })
   @IsOptional()

@@ -54,6 +54,7 @@ import {
   VoidRetailSaleDto,
   VoidRetailSaleReturnDto,
 } from './dto/retail-sale.dto';
+import { releaseSaleCommissions } from '../../shared/retail-commissions';
 import {
   AllocationSale,
   splitSalePayments,
@@ -193,6 +194,10 @@ const SALE_INCLUDE = {
       variant: { select: { label: true } },
     },
   },
+  // La ganancia del vendedor y lo que ya se descontó: la cuenta del cliente y el
+  // estado de cuenta la muestran por venta.
+  commission: { include: { discounts: { select: { amountCOP: true } } } },
+  commissionDiscounts: { select: { amountCOP: true } },
 } satisfies Prisma.RetailSaleInclude;
 
 type SaleWithItems = Prisma.RetailSaleGetPayload<{
@@ -916,7 +921,8 @@ export class RetailSalesService {
 
     for (const sale of sales) {
       const matching = sale.items.filter((item) => {
-        if (filters.productId && item.productId !== filters.productId) return false;
+        if (filters.productId && item.productId !== filters.productId)
+          return false;
         if (!term) return true;
         return normalizeTerm(
           `${item.name} ${item.variantLabel ?? ''} ${item.sku ?? ''}`,
@@ -971,7 +977,10 @@ export class RetailSalesService {
             (row.byPaymentMethod[payment.method] ?? 0) + amount;
           totals.byPaymentMethod[payment.method] =
             (totals.byPaymentMethod[payment.method] ?? 0) + amount;
-          if (filters.paymentMethod && payment.method !== filters.paymentMethod) {
+          if (
+            filters.paymentMethod &&
+            payment.method !== filters.paymentMethod
+          ) {
             continue;
           }
           const cost =
@@ -993,7 +1002,9 @@ export class RetailSalesService {
       rows: [...rows.values()]
         .filter((row) => row.soldCOP || row.collectedCOP || row.pendingCOP)
         .map((row) => ({ ...row, profitCOP: row.collectedCOP - row.costCOP }))
-        .sort((a, b) => b.collectedCOP - a.collectedCOP || b.soldCOP - a.soldCOP),
+        .sort(
+          (a, b) => b.collectedCOP - a.collectedCOP || b.soldCOP - a.soldCOP,
+        ),
     };
   }
 
@@ -1942,13 +1953,18 @@ export class RetailSalesService {
           : complete
             ? `Cobro completo de ${formatCOP(dto.amountCOP)} (${PAYMENT_METHOD_LABEL[method]})`
             : `Abono de ${formatCOP(dto.amountCOP)} (${PAYMENT_METHOD_LABEL[method]}) · quedan ${formatCOP(totalCOP - paidCOP)}`,
-        note: [allocationSummary(allocations), dto.note].filter(Boolean).join(' · ') || undefined,
+        note:
+          [allocationSummary(allocations), dto.note]
+            .filter(Boolean)
+            .join(' · ') || undefined,
         detail: {
           amountCOP: dto.amountCOP,
           method,
           paidCOP,
           balanceCOP: totalCOP - paidCOP,
-          ...(allocations.length ? { allocations: allocationDetail(allocations) } : {}),
+          ...(allocations.length
+            ? { allocations: allocationDetail(allocations) }
+            : {}),
         },
         occurredAt: paidAt,
       });
@@ -1975,7 +1991,8 @@ export class RetailSalesService {
       where: { id: paymentId, saleId: id, tenantId: ctx.tenantId },
       select: { id: true, amountCOP: true, voidedAt: true, paidAt: true },
     });
-    if (!payment) throw new BadRequestException('Ese abono no es de esta venta');
+    if (!payment)
+      throw new BadRequestException('Ese abono no es de esta venta');
     if (payment.voidedAt) {
       throw new BadRequestException('Ese abono está anulado: no pagó nada');
     }
@@ -2037,7 +2054,13 @@ export class RetailSalesService {
         discountCOP: true,
         shippingCOP: true,
         items: {
-          select: { id: true, totalCOP: true, name: true, variantLabel: true, quantity: true },
+          select: {
+            id: true,
+            totalCOP: true,
+            name: true,
+            variantLabel: true,
+            quantity: true,
+          },
         },
         payments: {
           where: { voidedAt: null },
@@ -2487,6 +2510,21 @@ export class RetailSalesService {
     if (existing.status === 'VOIDED') {
       throw new BadRequestException(
         'La venta está anulada: cambiarle el cliente no corregiría nada',
+      );
+    }
+
+    // La ganancia y sus descuentos son de una persona concreta: moverle el
+    // cliente por debajo dejaría la deuda de uno rebajada con la ganancia de otro.
+    const commissions = await this.prisma.retailSale.findUniqueOrThrow({
+      where: { id },
+      select: {
+        commission: { select: { id: true } },
+        _count: { select: { commissionDiscounts: true } },
+      },
+    });
+    if (commissions.commission || commissions._count.commissionDiscounts > 0) {
+      throw new BadRequestException(
+        'Esta venta tiene ganancia de vendedor: quítala primero desde la cuenta del cliente',
       );
     }
 
@@ -3507,6 +3545,11 @@ export class RetailSalesService {
     await this.tenantHelper.assertScopedRecord('retailSale', ctx, id, 'Sale');
 
     const sale = await this.prisma.$transaction(async (tx) => {
+      // Primero la ganancia del vendedor: así los totales de abajo ya son los
+      // de la venta sin ella, y lo descontado en otras vuelve a deberse.
+      await releaseSaleCommissions(tx, ctx, id, (db, saleId) =>
+        this.syncSalePayment(db, saleId),
+      );
       const existing = await tx.retailSale.findUniqueOrThrow({
         where: { id },
         include: { items: true, deliveries: true },
@@ -4188,6 +4231,24 @@ export class RetailSalesService {
       cashSessionId: sale.cashSessionId,
       subtotalCOP: sale.subtotalCOP,
       discountCOP: sale.discountCOP,
+      /** De `discountCOP`, cuánto es ganancia de vendedor descontada del saldo. */
+      commissionDiscountCOP: sale.commissionDiscounts.reduce(
+        (sum, row) => sum + row.amountCOP,
+        0,
+      ),
+      commission: sale.commission
+        ? {
+            customerId: sale.commission.customerId,
+            beneficiaryName: sale.commission.beneficiaryName,
+            standardPct: sale.commission.standardPct,
+            standardCOP: sale.commission.standardCOP,
+            agreedCOP: sale.commission.agreedCOP,
+            discountedCOP: sale.commission.discounts.reduce(
+              (sum, row) => sum + row.amountCOP,
+              0,
+            ),
+          }
+        : null,
       // Flete del envío cargado a esta venta. Está DENTRO de `totalCOP`: es lo
       // que hace que el cobro y el ingreso incluyan lo que se cobró por mandar
       // el paquete. 0 en toda venta de mostrador.
@@ -4316,7 +4377,9 @@ interface CheckedAllocation {
 
 /** "kit perfume + splash (15.000), 1 × Mantequillas Mini (5.000)". */
 function allocationSummary(rows: CheckedAllocation[]): string {
-  return rows.map((row) => `${row.label} (${formatCOP(row.amountCOP)})`).join(', ');
+  return rows
+    .map((row) => `${row.label} (${formatCOP(row.amountCOP)})`)
+    .join(', ');
 }
 
 function allocationDetail(rows: CheckedAllocation[]) {

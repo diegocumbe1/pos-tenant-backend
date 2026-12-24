@@ -100,6 +100,17 @@ export class RetailLocationsService {
     const draftBy = new Map(drafts.map((row) => [row.locationId, row.id]));
     const now = Date.now();
 
+    // El % vive en la ficha del cliente: la bodega solo lo lee.
+    const customers = await this.prisma.retailCustomer.findMany({
+      where: {
+        id: { in: locations.flatMap((row) => row.customerId ?? []) },
+        tenantId: ctx.tenantId,
+        deletedAt: null,
+      },
+      select: { id: true, name: true, commissionPct: true },
+    });
+    const customerBy = new Map(customers.map((row) => [row.id, row]));
+
     return locations.map((location) => ({
       id: location.id,
       name: location.name,
@@ -121,7 +132,12 @@ export class RetailLocationsService {
         location.allyTiers === null
           ? null
           : normalizeAllyTiers(location.allyTiers),
-      customerId: location.customerId,
+      customerId: customerBy.has(location.customerId ?? '')
+        ? location.customerId
+        : null,
+      customerName: customerBy.get(location.customerId ?? '')?.name ?? null,
+      commissionPct:
+        customerBy.get(location.customerId ?? '')?.commissionPct ?? null,
       lastCountAt: lastCountBy.get(location.id) ?? null,
       // Atrasada: tiene frecuencia y ya pasó, contando desde la última revista
       // o, si nunca se hizo, desde que se creó la bodega.
@@ -182,6 +198,8 @@ export class RetailLocationsService {
         },
       });
 
+      await this.linkCustomer(tx, ctx, location, dto);
+
       if (dto.initialCount?.length) {
         await this.applyCount(tx, ctx, {
           locationId: location.id,
@@ -221,33 +239,125 @@ export class RetailLocationsService {
       }
     }
 
-    return this.prisma.retailStockLocation.update({
-      where: { id },
-      data: {
-        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-        ...(dto.holderName !== undefined
-          ? { holderName: dto.holderName.trim() || null }
-          : {}),
-        ...(dto.phone !== undefined ? { phone: dto.phone.trim() || null } : {}),
-        ...(dto.note !== undefined ? { note: dto.note.trim() || null } : {}),
-        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
-        ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
-        ...(dto.kind !== undefined ? { kind: dto.kind } : {}),
-        ...(dto.countEveryDays !== undefined
-          ? { countEveryDays: dto.countEveryDays }
-          : {}),
-        ...(dto.allyTiers !== undefined
-          ? {
-              allyTiers:
-                dto.allyTiers === null
-                  ? Prisma.DbNull
-                  : (normalizeAllyTiers(
-                      dto.allyTiers,
-                    ) as Prisma.InputJsonValue),
-            }
-          : {}),
-      },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.retailStockLocation.update({
+        where: { id },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+          ...(dto.holderName !== undefined
+            ? { holderName: dto.holderName.trim() || null }
+            : {}),
+          ...(dto.phone !== undefined
+            ? { phone: dto.phone.trim() || null }
+            : {}),
+          ...(dto.note !== undefined ? { note: dto.note.trim() || null } : {}),
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+          ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
+          ...(dto.kind !== undefined ? { kind: dto.kind } : {}),
+          ...(dto.countEveryDays !== undefined
+            ? { countEveryDays: dto.countEveryDays }
+            : {}),
+          ...(dto.allyTiers !== undefined
+            ? {
+                allyTiers:
+                  dto.allyTiers === null
+                    ? Prisma.DbNull
+                    : (normalizeAllyTiers(
+                        dto.allyTiers,
+                      ) as Prisma.InputJsonValue),
+              }
+            : {}),
+        },
+      });
+      await this.linkCustomer(tx, ctx, updated, dto);
+      return updated;
+    }, this.txOptions);
+  }
+
+  /**
+   * Vincula la bodega con la ficha de su dueño y guarda ahí el %.
+   *
+   * UN SOLO DATO, DOS PANTALLAS: no se copia a la bodega, así que cambiarlo en
+   * Clientes o aquí es lo mismo. Con % y sin cliente se busca la ficha por
+   * teléfono y luego por nombre, antes de crear una repetida.
+   */
+  private async linkCustomer(
+    tx: Tx,
+    ctx: TenantContext,
+    location: {
+      id: string;
+      name: string;
+      holderName: string | null;
+      phone: string | null;
+      isDefault: boolean;
+      customerId: string | null;
+    },
+    dto: { customerId?: string | null; commissionPct?: number | null },
+  ) {
+    if (dto.customerId === undefined && dto.commissionPct === undefined) return;
+    if (location.isDefault) {
+      if (dto.customerId || dto.commissionPct) {
+        throw new BadRequestException(
+          'La bodega principal es la tienda: no se le asigna ganancia',
+        );
+      }
+      return;
+    }
+    const scope = {
+      tenantId: ctx.tenantId,
+      branchId: ctx.branchId,
+      deletedAt: null,
+    };
+    const wanted =
+      dto.customerId !== undefined ? dto.customerId : location.customerId;
+    let customerId = wanted
+      ? ((
+          await tx.retailCustomer.findFirst({
+            where: { ...scope, id: wanted },
+            select: { id: true },
+          })
+        )?.id ?? null)
+      : null;
+    if (dto.customerId && !customerId) {
+      throw new BadRequestException('Ese cliente no existe');
+    }
+    if (!customerId && dto.commissionPct) {
+      const phone = location.phone?.replace(/\s/g, '') || null;
+      const name = location.holderName ?? location.name;
+      const found =
+        (phone
+          ? await tx.retailCustomer.findFirst({
+              where: { ...scope, phone },
+              select: { id: true },
+            })
+          : null) ??
+        (await tx.retailCustomer.findFirst({
+          where: { ...scope, name: { equals: name, mode: 'insensitive' } },
+          select: { id: true },
+        })) ??
+        (await tx.retailCustomer.create({
+          data: {
+            tenantId: ctx.tenantId,
+            branchId: ctx.branchId,
+            name,
+            notes: `Bodega · ${location.name}`,
+          },
+          select: { id: true },
+        }));
+      customerId = found.id;
+    }
+    if (customerId !== location.customerId) {
+      await tx.retailStockLocation.update({
+        where: { id: location.id },
+        data: { customerId },
+      });
+    }
+    if (customerId && dto.commissionPct !== undefined) {
+      await tx.retailCustomer.update({
+        where: { id: customerId },
+        data: { commissionPct: dto.commissionPct },
+      });
+    }
   }
 
   /**
