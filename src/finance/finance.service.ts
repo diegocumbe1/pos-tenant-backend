@@ -28,6 +28,10 @@ import {
 import { accumulateBuckets } from './expense-buckets';
 import { ExpenseRow, toExpenseDto } from './expense-dto';
 import { resolveNature } from './expense-nature';
+import {
+  dropOwnerPaidFunding,
+  syncOwnerPaidExpense,
+} from './owner-paid-expense';
 import { Period, PeriodQueryDto } from './dto/period-query.dto';
 import { PayrollQueryDto } from './dto/payroll-query.dto';
 import { CaptureOrigin } from '../common/capture-origin';
@@ -220,6 +224,10 @@ export interface CashMovement {
   outsideBusiness?: boolean;
   /** Solo diferencias de cierre: lo que ya se confirmó (sobrante aceptado). */
   confirmedCOP?: number;
+  /** Cuándo se anotó (gastos y capital). `at` es la fecha que le pusieron. */
+  recordedAt?: Date;
+  /** Un aporte que existe para pagar gastos concretos. */
+  fundsExpense?: boolean;
 }
 
 /** Cómo entra a la caja cada tipo de movimiento de capital. */
@@ -1370,6 +1378,7 @@ export class FinanceService {
           concept: true,
           moneyAccountId: true,
           paidOutsideBusiness: true,
+          createdAt: true,
         },
       }),
       this.prisma.capitalMovement.findMany({
@@ -1393,6 +1402,8 @@ export class FinanceService {
           moneyAccountId: true,
           paidOutsideBusiness: true,
           counterpartyName: true,
+          createdAt: true,
+          allocations: { select: { id: true }, take: 1 },
         },
       }),
     ]);
@@ -1496,6 +1507,7 @@ export class FinanceService {
         label: expense.concept,
         moneyAccountId: expense.moneyAccountId,
         outsideBusiness: expense.paidOutsideBusiness === true,
+        recordedAt: expense.createdAt,
       });
     }
     for (const movement of capital) {
@@ -1522,6 +1534,8 @@ export class FinanceService {
         method: movement.fundingSource ?? undefined,
         moneyAccountId: movement.moneyAccountId,
         outsideBusiness: movement.paidOutsideBusiness === true,
+        recordedAt: movement.createdAt,
+        fundsExpense: movement.allocations.length > 0,
       });
     }
     return rows.filter((row) => row.amountCOP > 0);
@@ -2025,11 +2039,21 @@ export class FinanceService {
         ...(await this.expenseAccountData(ctx, dto)),
       },
     });
+    // La pantalla registra ella misma el aporte del dueño; el agente no.
+    if (origin && dto.paidOutsideBusiness) {
+      await this.prisma.$transaction((tx) =>
+        syncOwnerPaidExpense(tx, expense.id, {
+          wasOutside: false,
+          userId: ctx.userId,
+        }),
+      );
+    }
     return this.toExpenseDto(expense);
   }
 
   async updateExpense(ctx: TenantContext, id: string, dto: UpdateExpenseDto) {
     await this.assertExpense(ctx, id);
+    const accountData = await this.expenseAccountData(ctx, dto);
     let incurredAt: Date | undefined;
     if (dto.incurredAt !== undefined) {
       const day = new Date(dto.incurredAt);
@@ -2043,27 +2067,39 @@ export class FinanceService {
         now: new Date(),
       });
     }
-    const expense = await this.prisma.expense.update({
-      where: { id },
-      data: {
-        category: dto.category,
-        concept: dto.concept,
-        amountCOP: dto.amountCOP,
-        incurredAt,
-        frequency: dto.frequency,
-        isRecurring: dto.isRecurring,
-        dueDate:
-          dto.dueDate !== undefined
-            ? dto.dueDate
-              ? new Date(dto.dueDate)
-              : null
-            : undefined,
-        note: dto.note,
-        nature: dto.nature,
-        discountCOP:
-          dto.discountCOP !== undefined ? dto.discountCOP || null : undefined,
-        ...(await this.expenseAccountData(ctx, dto)),
-      },
+    const expense = await this.prisma.$transaction(async (tx) => {
+      const before = await tx.expense.findUniqueOrThrow({
+        where: { id },
+        select: { paidOutsideBusiness: true },
+      });
+      const updated = await tx.expense.update({
+        where: { id },
+        data: {
+          category: dto.category,
+          concept: dto.concept,
+          amountCOP: dto.amountCOP,
+          incurredAt,
+          frequency: dto.frequency,
+          isRecurring: dto.isRecurring,
+          dueDate:
+            dto.dueDate !== undefined
+              ? dto.dueDate
+                ? new Date(dto.dueDate)
+                : null
+              : undefined,
+          note: dto.note,
+          nature: dto.nature,
+          discountCOP:
+            dto.discountCOP !== undefined ? dto.discountCOP || null : undefined,
+          ...accountData,
+        },
+      });
+      // Si lo pagó el dueño, su aporte sigue al gasto (valor, fecha y origen).
+      await syncOwnerPaidExpense(tx, id, {
+        wasOutside: before.paidOutsideBusiness === true,
+        userId: ctx.userId,
+      });
+      return updated;
     });
     return this.toExpenseDto(expense);
   }
@@ -2093,7 +2129,10 @@ export class FinanceService {
 
   async removeExpense(ctx: TenantContext, id: string) {
     await this.assertExpense(ctx, id);
-    await this.prisma.expense.delete({ where: { id } });
+    await this.prisma.$transaction(async (tx) => {
+      await dropOwnerPaidFunding(tx, id);
+      await tx.expense.delete({ where: { id } });
+    });
     return { ok: true };
   }
 

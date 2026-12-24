@@ -26,6 +26,7 @@ import {
   currentBalances,
   dailyBreakdown,
   monthlyHistory,
+  recordedLate,
   rowAccount,
   splitBase,
   type ChainEntry,
@@ -526,8 +527,18 @@ export class CashClosingsService {
       movements: entry.rows
         .filter((r) => r.origin !== 'SALES')
         .sort((a, b) => b.at.getTime() - a.at.getTime())
-        .slice(0, 50)
+        .slice(0, 300)
         .map((r) => ({
+          origin: r.origin,
+          refId: r.refId ?? null,
+          accountId: r.outsideBusiness ? null : rowAccount(r, accounts),
+          /** Lo pagó el dueño: no salió de la caja. */
+          outsideBusiness: r.outsideBusiness === true,
+          fundsExpense: r.fundsExpense === true,
+          /** Cuándo se anotó, si fue después de contar la plata. */
+          recordedLateOn: recordedLate(r, entry)
+            ? calendarDayCO(r.recordedAt!)
+            : null,
           day: calendarDayCO(r.at),
           category: r.category,
           label: r.label ?? null,

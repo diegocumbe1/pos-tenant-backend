@@ -746,6 +746,16 @@ export interface HintContext {
   formatCOP: (amount: number) => string;
 }
 
+/** Se anotó después de contar la plata, con una fecha de antes. */
+export const recordedLate = (
+  row: CashMovement,
+  entry: { closedAt: Date },
+): boolean =>
+  row.origin === 'EXPENSE' &&
+  !row.outsideBusiness &&
+  !!row.recordedAt &&
+  row.recordedAt.getTime() > entry.closedAt.getTime();
+
 const close = (a: number, b: number) => Math.abs(a - b) <= CASH_TOLERANCE_COP;
 
 function datesBetween(from: string, to: string) {
@@ -806,21 +816,72 @@ export function closingHints(ctx: HintContext): ClosingHint[] {
 
   if (diff > 0) {
     // Sobra plata: algo se anotó como salida y no salió, o entró sin anotarse.
+    // Solo cuenta si al menos uno se restó de la caja: lo que pagó el dueño entra
+    // y sale por igual.
     const seen = new Map<string, CashMovement>();
     for (const row of expenses) {
-      const key = `${row.label ?? ''}|${row.amountCOP}`;
+      const label = row.label?.trim().toLowerCase();
+      const key = `${label ?? ''}|${row.amountCOP}`;
       const twin = seen.get(key);
-      if (twin && close(row.amountCOP, diff)) {
+      const all = close(row.amountCOP, diff);
+      // Pagados de sitios distintos son dos compras, no una anotada dos veces.
+      const fits =
+        !!label &&
+        row.amountCOP < diff &&
+        !!twin &&
+        !!twin.outsideBusiness === !!row.outsideBusiness &&
+        (twin.moneyAccountId ?? null) === (row.moneyAccountId ?? null);
+      if (
+        twin &&
+        !(twin.outsideBusiness && row.outsideBusiness) &&
+        (all || fits)
+      ) {
         hints.push({
           code: 'DUPLICATE_EXPENSE',
-          confidence: 'HIGH',
+          confidence: all ? 'HIGH' : 'MEDIUM',
           title: 'Puede ser un gasto registrado dos veces',
-          detail: `"${row.label ?? 'Gasto'}" por ${cop(row.amountCOP)} aparece el ${dayOf(twin)} y el ${dayOf(row)}, y eso es justo lo que sobra.`,
+          detail:
+            `"${row.label ?? 'Gasto'}" por ${cop(row.amountCOP)} aparece el ${dayOf(twin)} y el ${dayOf(row)}` +
+            (all
+              ? ', y eso es justo lo que sobra.'
+              : '. Si fue una sola compra, borra el que sobra.'),
           action: 'EXPENSE',
         });
         break;
       }
       seen.set(key, row);
+    }
+    // Se contó, y después alguien anotó un gasto con fecha anterior: si esa plata
+    // hubiera salido antes de contar, no habría estado en el cajón.
+    const late = expenses.filter(
+      (r) => recordedLate(r, entry) && r.amountCOP <= diff,
+    );
+    if (late.length) {
+      const total = late.reduce((s, r) => s + r.amountCOP, 0);
+      const names = late
+        .slice(0, 3)
+        .map(
+          (r) =>
+            `"${r.label ?? 'Gasto'}" por ${cop(r.amountCOP)} (fecha ${dayOf(r)}, anotado el ${calendarDayCO(r.recordedAt!)})`,
+        )
+        .join(', ');
+      hints.push({
+        code: 'LATE_EXPENSE',
+        confidence: close(total, diff) ? 'HIGH' : 'MEDIUM',
+        title: 'Hay gastos anotados después de contar la plata',
+        detail: `${names}${late.length > 3 ? ` y ${late.length - 3} más` : ''}. Si se pagó después del cierre, corrige la fecha; si lo pagó el dueño, dilo en "¿De dónde salió?".`,
+        action: 'EXPENSE',
+      });
+    }
+    if (entry.isFirst) {
+      hints.push({
+        code: 'STARTING_CASH',
+        confidence: 'MEDIUM',
+        title: 'Puede ser la plata que ya había al empezar',
+        detail:
+          'Es el primer cierre y Lynko arranca en $0. Lo que ya estaba en el cajón o en el banco antes de la primera venta aparece como sobrante: confírmalo con "Lo puso el dueño".',
+        action: 'NONE',
+      });
     }
     const match = expenses.find((r) => close(r.amountCOP, diff));
     if (match && !hints.some((h) => h.code === 'DUPLICATE_EXPENSE')) {

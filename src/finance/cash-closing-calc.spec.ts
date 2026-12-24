@@ -820,3 +820,37 @@ describe('banco con lo que entró hoy', () => {
     expect(balanceFromSalesIn(first, 'bank', 1000, accounts)).toBeNull();
   });
 });
+
+describe('pista de gasto repetido', () => {
+  const codes = (second: Partial<CashMovement>) => {
+    const rows = [
+      expense('2026-12-19', 21000, { label: 'six', moneyAccountId: 'cash' }),
+      expense('2026-12-19', 21000, { label: 'Six', ...second }),
+    ];
+    const [entry] = computeChain(
+      [closing('c1', '2026-12-20', 100000, 0)],
+      rows,
+      [],
+      accounts,
+    );
+    return closingHints({
+      entry,
+      accounts,
+      pendingSuggestedCOP: 0,
+      templates: [],
+      previous: [],
+      formatCOP: String,
+    }).map((h) => h.code);
+  };
+
+  it('avisa si los dos salieron de la misma cuenta', () => {
+    expect(codes({ moneyAccountId: 'cash' })).toContain('DUPLICATE_EXPENSE');
+  });
+
+  it('no avisa si se pagaron de sitios distintos', () => {
+    expect(codes({ moneyAccountId: 'bank' })).not.toContain(
+      'DUPLICATE_EXPENSE',
+    );
+    expect(codes({ outsideBusiness: true })).not.toContain('DUPLICATE_EXPENSE');
+  });
+});

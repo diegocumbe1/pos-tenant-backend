@@ -25,6 +25,10 @@ import {
   editedInstant,
   movementInstant,
 } from '../finance/closing-window';
+import {
+  dropOwnerPaidFunding,
+  syncOwnerPaidExpense,
+} from '../finance/owner-paid-expense';
 
 /** Movimientos de nómina que son salida de caja y por eso gasto. */
 const EXPENSE_TYPES: LedgerEntryType[] = ['PAYMENT', 'ADVANCE'];
@@ -318,6 +322,7 @@ export class StaffCompensationService {
       });
       if (res.count === 0)
         throw new NotFoundException('Ledger entry not found');
+      await dropOwnerPaidFunding(tx, payrollExpenseId(id));
       await tx.expense.deleteMany({
         where: { id: payrollExpenseId(id), tenantId: ctx.tenantId },
       });
@@ -343,13 +348,14 @@ export class StaffCompensationService {
     const id = payrollExpenseId(entry.id);
     // Corregido a préstamo, incentivo o descuento: deja de ser gasto.
     if (!EXPENSE_TYPES.includes(entry.type) || !branchId) {
+      await dropOwnerPaidFunding(tx, id);
       await tx.expense.deleteMany({ where: { id, tenantId: entry.tenantId } });
       return;
     }
     // Pagar la nómina después de cerrar caja no descuadra ese cierre.
     const current = await tx.expense.findUnique({
       where: { id },
-      select: { incurredAt: true },
+      select: { incurredAt: true, paidOutsideBusiness: true },
     });
     const closing = {
       closings: await closingsOfDay(
@@ -392,6 +398,10 @@ export class StaffCompensationService {
       where: { id },
       create: { id, ...data, ...account },
       update: { ...data, ...account },
+    });
+    await syncOwnerPaidExpense(tx, id, {
+      wasOutside: current?.paidOutsideBusiness === true,
+      userId: ctx.userId,
     });
   }
 
