@@ -2328,7 +2328,9 @@ export class RetailSalesService {
     });
 
     const paidCOP = sale.payments.reduce((sum, row) => sum + row.amountCOP, 0);
-    const complete = paidCOP >= sale.totalCOP && sale.totalCOP > 0;
+    // Una venta que quedó en 0 (descuento del 100%) no le debe nada a nadie: sin
+    // esto se quedaba para siempre en Por cobrar con saldo $0.
+    const complete = paidCOP >= sale.totalCOP;
 
     await tx.retailSale.update({
       where: { id },
@@ -3033,6 +3035,19 @@ export class RetailSalesService {
         0,
       );
       const saleDiscountCOP = dto.discountCOP ?? sale.discountCOP;
+      // La ganancia del vendedor va dentro del descuento y tiene su propio
+      // registro: bajar de ahí la borraría a medias.
+      if (saleDiscountCOP < sale.discountCOP) {
+        const commissions = await tx.retailCommissionDiscount.aggregate({
+          where: { saleId: id },
+          _sum: { amountCOP: true },
+        });
+        if (saleDiscountCOP < (commissions._sum.amountCOP ?? 0)) {
+          throw new BadRequestException(
+            'Ese descuento incluye la ganancia del vendedor: quítala desde la cuenta del cliente',
+          );
+        }
+      }
       // El flete va DENTRO del total porque es plata que el cliente debe igual
       // que la mercancía. Se corrige acá y en ningún otro lado: el flujo del
       // envío deja intacta toda venta ya cobrada (`if (paymentStatus === 'PAID')
@@ -3183,10 +3198,15 @@ export class RetailSalesService {
       await this.logSaleEvent(tx, ctx, id, {
         kind: 'ITEMS_EDITED',
         summary:
-          `Productos corregidos: ${before} → ${after} unidad(es), ` +
+          (before === after && saleDiscountCOP !== sale.discountCOP
+            ? 'Venta corregida: '
+            : `Productos corregidos: ${before} → ${after} unidad(es), `) +
           `${formatCOP(sale.totalCOP)} → ${formatCOP(totalCOP)}` +
           (shippingCOP !== sale.shippingCOP
             ? ` · flete ${formatCOP(sale.shippingCOP)} → ${formatCOP(shippingCOP)}`
+            : '') +
+          (saleDiscountCOP !== sale.discountCOP
+            ? ` · descuento ${formatCOP(sale.discountCOP)} → ${formatCOP(saleDiscountCOP)}`
             : '') +
           (methodChanged
             ? ` · medio corregido a ${PAYMENT_METHOD_LABEL[dto.paymentMethod!]}`
@@ -3203,6 +3223,12 @@ export class RetailSalesService {
           units: after,
           ...(shippingCOP !== sale.shippingCOP
             ? { shippingBeforeCOP: sale.shippingCOP, shippingCOP }
+            : {}),
+          ...(saleDiscountCOP !== sale.discountCOP
+            ? {
+                discountBeforeCOP: sale.discountCOP,
+                discountCOP: saleDiscountCOP,
+              }
             : {}),
           ...(methodChanged
             ? {

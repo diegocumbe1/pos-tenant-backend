@@ -127,13 +127,6 @@ async function shiftSaleTotal(
     });
   }
   await sync(tx, saleId);
-  // La ganancia cubrió todo lo que debía: sin abonos, `sync` la dejaría por cobrar.
-  if (sale.totalCOP === 0) {
-    await tx.retailSale.update({
-      where: { id: saleId },
-      data: { paymentStatus: 'PAID', paidAt: new Date() },
-    });
-  }
 }
 
 /** Descuenta de la deuda de la persona lo pendiente de esas ganancias (o de todas). */
