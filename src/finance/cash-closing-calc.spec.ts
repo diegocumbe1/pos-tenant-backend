@@ -983,3 +983,32 @@ describe('un cierre de un día con días sin cerrar en medio', () => {
     expect(entry.carried!.skippedDays).toEqual([]);
   });
 });
+
+describe('QR y transferencia en un cierre', () => {
+  const qr = { ...sale('2026-12-23', 30_000, 'TRANSFER'), methodDetail: 'QR' };
+  const wire = {
+    ...sale('2026-12-23', 50_000, 'TRANSFER'),
+    methodDetail: 'TRANSFER',
+  };
+
+  it('suman en la misma cuenta y se pueden ver aparte', () => {
+    expect(collectedByMethod([qr, wire])).toEqual([
+      {
+        method: 'TRANSFER',
+        amountCOP: 80_000,
+        count: 2,
+        parts: [
+          { method: 'TRANSFER', amountCOP: 50_000, count: 1 },
+          { method: 'QR', amountCOP: 30_000, count: 1 },
+        ],
+      },
+    ]);
+    expect(rowAccount(qr, accounts)).toBe('bank');
+  });
+
+  it('sin detalle no inventa partes', () => {
+    expect(collectedByMethod([sale('2026-12-23', 10, 'TRANSFER')])).toEqual([
+      { method: 'TRANSFER', amountCOP: 10, count: 1 },
+    ]);
+  });
+});

@@ -131,22 +131,44 @@ export function pendingDifference(
 }
 
 /** Cuánto entró por ventas con cada medio: contra esto se cuenta la caja. */
+export interface MethodTotal {
+  method: string;
+  amountCOP: number;
+  count: number;
+}
+
 export function collectedByMethod(
   rows: CashMovement[],
-): Array<{ method: string; amountCOP: number; count: number }> {
-  const byMethod = new Map<
-    string,
-    { method: string; amountCOP: number; count: number }
-  >();
+): Array<MethodTotal & { parts?: MethodTotal[] }> {
+  const byMethod = new Map<string, Map<string, MethodTotal>>();
   for (const row of rows) {
     if (row.origin !== 'SALES' || row.direction !== 'IN') continue;
     const method = row.method?.toUpperCase() ?? 'UNKNOWN';
-    const item = byMethod.get(method) ?? { method, amountCOP: 0, count: 0 };
+    const detail = row.methodDetail ?? method;
+    const parts = byMethod.get(method) ?? new Map<string, MethodTotal>();
+    const item = parts.get(detail) ?? {
+      method: detail,
+      amountCOP: 0,
+      count: 0,
+    };
     item.amountCOP += row.amountCOP;
     item.count += 1;
-    byMethod.set(method, item);
+    parts.set(detail, item);
+    byMethod.set(method, parts);
   }
-  return [...byMethod.values()].sort((a, b) => b.amountCOP - a.amountCOP);
+  const bySize = (a: MethodTotal, b: MethodTotal) => b.amountCOP - a.amountCOP;
+  return [...byMethod]
+    .map(([method, details]) => {
+      const parts = [...details.values()].sort(bySize);
+      return {
+        method,
+        amountCOP: parts.reduce((s, p) => s + p.amountCOP, 0),
+        count: parts.reduce((s, p) => s + p.count, 0),
+        // Solo si dice algo más que el medio: QR dentro de transferencias.
+        ...(parts.some((p) => p.method !== method) ? { parts } : {}),
+      };
+    })
+    .sort(bySize);
 }
 
 /**

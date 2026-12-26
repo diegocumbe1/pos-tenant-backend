@@ -66,6 +66,12 @@ function restaurantCashMethod(method: string): string {
   return 'TRANSFER';
 }
 
+/** El QR y la transferencia van a la misma cuenta, pero se pueden ver aparte. */
+const cashPart = (method: string) => ({
+  method: restaurantCashMethod(method),
+  methodDetail: method.toUpperCase(),
+});
+
 interface Range {
   from: Date;
   to: Date;
@@ -212,6 +218,8 @@ export interface CashMovement {
    */
   origin: 'SALES' | 'EXPENSE' | 'CAPITAL' | 'RECONCILIATION';
   amountCOP: number;
+  /** El medio tal como se cobró ('QR'), cuando `method` lo junta con otro. */
+  methodDetail?: string;
   /** id del gasto o del movimiento de capital (para vincular aportes a gastos). */
   refId?: string;
   /** Concepto del gasto, para mostrarlo por nombre y no por fecha. */
@@ -1420,17 +1428,17 @@ export class FinanceService {
         parts.length > 0 && sum === split.totalCOP
           ? parts.map((c) => ({
               amountCOP: c.amount,
-              method: restaurantCashMethod(c.method),
+              ...cashPart(c.method),
             }))
           : [
               {
                 amountCOP: split.totalCOP,
-                method:
-                  parts.length === 1
-                    ? restaurantCashMethod(parts[0].method)
-                    : parts.length > 1
-                      ? 'MIXED'
-                      : undefined,
+                ...(parts.length === 1
+                  ? cashPart(parts[0].method)
+                  : {
+                      method: parts.length > 1 ? 'MIXED' : undefined,
+                      methodDetail: undefined,
+                    }),
               },
             ];
       for (const part of byMethod) {
@@ -1441,6 +1449,7 @@ export class FinanceService {
           origin: 'SALES',
           amountCOP: part.amountCOP,
           method: part.method,
+          methodDetail: part.methodDetail,
           businessDay: split.order?.businessDay,
         });
       }

@@ -28,6 +28,7 @@ import {
   monthlyHistory,
   recordedLate,
   rowAccount,
+  salesInto,
   splitBase,
   type ChainEntry,
   type ClosingAccount,
@@ -478,6 +479,31 @@ export class CashClosingsService {
     };
   }
 
+  /** Gastos, aportes y retiros de un cierre, uno por uno. */
+  private movements(entry: ChainEntry, accounts: ClosingAccount[]) {
+    return entry.ownRows
+      .filter((r) => r.origin !== 'SALES')
+      .sort((a, b) => b.at.getTime() - a.at.getTime())
+      .slice(0, 300)
+      .map((r) => ({
+        origin: r.origin,
+        refId: r.refId ?? null,
+        accountId: r.outsideBusiness ? null : rowAccount(r, accounts),
+        /** Lo pagó el dueño: no salió de la caja. */
+        outsideBusiness: r.outsideBusiness === true,
+        fundsExpense: r.fundsExpense === true,
+        /** Cuándo se anotó, si fue después de contar la plata. */
+        recordedLateOn: recordedLate(r, entry)
+          ? calendarDayCO(r.recordedAt!)
+          : null,
+        day: calendarDayCO(r.at),
+        category: r.category,
+        label: r.label ?? null,
+        direction: r.direction,
+        amountCOP: r.amountCOP,
+      }));
+  }
+
   /** Las causas probables y de qué se compone lo esperado de un cierre. */
   private async explain(
     ctx: TenantContext,
@@ -527,27 +553,7 @@ export class CashClosingsService {
       ),
       collectedByMethod: collectedByMethod(entry.ownRows),
       days: dailyBreakdown(entry.ownRows, entry.day),
-      movements: entry.ownRows
-        .filter((r) => r.origin !== 'SALES')
-        .sort((a, b) => b.at.getTime() - a.at.getTime())
-        .slice(0, 300)
-        .map((r) => ({
-          origin: r.origin,
-          refId: r.refId ?? null,
-          accountId: r.outsideBusiness ? null : rowAccount(r, accounts),
-          /** Lo pagó el dueño: no salió de la caja. */
-          outsideBusiness: r.outsideBusiness === true,
-          fundsExpense: r.fundsExpense === true,
-          /** Cuándo se anotó, si fue después de contar la plata. */
-          recordedLateOn: recordedLate(r, entry)
-            ? calendarDayCO(r.recordedAt!)
-            : null,
-          day: calendarDayCO(r.at),
-          category: r.category,
-          label: r.label ?? null,
-          direction: r.direction,
-          amountCOP: r.amountCOP,
-        })),
+      movements: this.movements(entry, accounts),
     };
   }
 
@@ -688,7 +694,8 @@ export class CashClosingsService {
 
   /**
    * Antes de contar: desde cuándo cubre, qué días quedaron sin cerrar en medio
-   * y con cuánto arranca cada cuenta. No dice cuánto debe haber.
+   * y con cuánto arranca cada cuenta. Trae también los totales del periodo, para
+   * consultarlos sin salir del cierre; la pantalla los muestra solo si se piden.
    */
   async coverage(ctx: TenantContext, dto: ClosingCoverageDto) {
     const accounts = await this.accounts(ctx);
@@ -710,7 +717,12 @@ export class CashClosingsService {
             (entry.carried?.lines.find((l) => l.accountId === a.id)?.netCOP ??
               0)
           : null,
+        expectedCOP:
+          entry.lines.find((l) => l.accountId === a.id)?.expectedCOP ?? null,
+        salesInCOP: salesInto(entry, a.id, accounts),
       })),
+      collectedByMethod: collectedByMethod(entry.ownRows),
+      movements: this.movements(entry, accounts),
     };
   }
 
