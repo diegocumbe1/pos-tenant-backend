@@ -20,7 +20,7 @@ import { BarberTenantHelper } from '../../shared/barber-tenant.helper';
 import { COMPLETED_STATUS_VARIANTS } from '../../shared/appointment-status';
 import { appointmentPriceCOP } from '../../shared/duration-price';
 import {
-  addMonthsDay,
+  accountPeriods,
   planCycle,
   usedInCycle,
   type FreezeRange,
@@ -1163,9 +1163,12 @@ export class BarberChargesService {
           !plan.sessionsAccumulate && (!endsOn || start <= endsOn) && left > 0,
       };
     }
+    // Vencido: cómo cerró su último mes, no un "0 de 4" de un mes que no tiene.
+    const planEnd = plan ? dayOf(plan.endsOn) : null;
+    const cycleDay = planEnd && planEnd < onDay ? planEnd : onDay;
     const cycle =
       plan && plan.sessionsPerMonth !== null
-        ? this.cycleUsage(plan, onDay, appointmentId)
+        ? this.cycleUsage(plan, cycleDay, appointmentId)
         : null;
     return {
       customerId,
@@ -1301,9 +1304,29 @@ export class BarberChargesService {
       /** Visitas de ese mes que nada cubrió ni cobró (sin plan o pasadas del cupo). */
       unsettledAppointmentIds: string[];
     }[] = [];
-    for (let k = 0; addMonthsDay(firstStart, k) <= today; k++) {
-      const start = addMonthsDay(firstStart, k);
-      const end = addDays(addMonthsDay(firstStart, k + 1), -1);
+    // Los tramos salen de las fechas de cada plan. Un cobro de visitas sueltas
+    // ("3 sesiones") también guarda fechas, pero no es un plan: no parte nada.
+    const spans = plans
+      .filter(
+        ({ row }) =>
+          row.endsOn !== null &&
+          !(
+            row.sessionsTotal !== null &&
+            row.service &&
+            row.service.sessionsIncluded === null
+          ),
+      )
+      .map(({ row, dto }) => ({
+        id: row.id,
+        start: dto.startsOn ?? calendarDayCO(row.chargedAt),
+        end: dto.endsOn!,
+        freezes: this.freezesOf(row),
+      }));
+    // Lo que suman los tramos sin cobrar (ver `totals`).
+    let notChargedCOP = 0;
+    for (const period of accountPeriods(spans, firstStart, today)) {
+      const { start, end } = period;
+      const own = plans.find((p) => p.row.id === period.planId);
       const inMonth = visitDays.filter((v) => v.day >= start && v.day <= end);
       const covering = plans.filter((p) => {
         const from = p.dto.startsOn ?? calendarDayCO(p.row.chargedAt);
@@ -1321,12 +1344,22 @@ export class BarberChargesService {
           : inMonth.length > 0
             ? 'PAID'
             : 'INACTIVE';
+      // Unos días entre un plan y el siguiente en los que no vino: nada que ver.
+      if (status === 'INACTIVE' && period.partial && end < today) continue;
+      if (status === 'NOT_CHARGED') {
+        // Pocos días sin plan no valen un mes: valen las visitas que hizo.
+        const unsettled = inMonth.filter((v) => !v.settled).length;
+        notChargedCOP +=
+          period.partial && perSessionCOP
+            ? Math.min(planPriceCOP, unsettled * perSessionCOP)
+            : planPriceCOP;
+      }
       months.push({
         start,
         end,
         isCurrent: start <= today && today <= end,
         sessions: inMonth.length,
-        sessionsPerMonth,
+        sessionsPerMonth: own?.row.sessionsPerMonth ?? sessionsPerMonth,
         status,
         charges: covering.map((p) => ({
           id: p.dto.id,
@@ -1343,12 +1376,11 @@ export class BarberChargesService {
     }
 
     // Lo que debe: saldos de los cobros (una vez cada uno, aunque cubran
-    // varios meses) + un mes de plan por cada mes que vino sin cobro.
+    // varios meses) + lo de cada tramo en que vino sin cobro.
     const owedCharges = new Map<string, number>();
     for (const m of months)
       for (const c of m.charges)
         if (c.balanceCOP > 0) owedCharges.set(c.id, c.balanceCOP);
-    const notCharged = months.filter((m) => m.status === 'NOT_CHARGED');
     // El plan que se renueva: el de vigencia más reciente.
     const renewable = plans
       .filter((p) => p.dto.endsOn)
@@ -1382,7 +1414,7 @@ export class BarberChargesService {
         ).length,
         owedCOP:
           [...owedCharges.values()].reduce((a, b) => a + b, 0) +
-          notCharged.length * planPriceCOP,
+          notChargedCOP,
       },
     };
   }
@@ -2210,7 +2242,12 @@ export class BarberChargesService {
           ? addDays(planCycle(startsOn, d, freezes).end, 1)
           : d;
       });
-    return usedInCycle(startsOn, day, days, freezes);
+    const cycle = usedInCycle(startsOn, day, days, freezes);
+    // El último mes cierra con el plan: hasta el 11-dic si eso se eligió.
+    const endsOn = dayOf(charge.endsOn);
+    return endsOn && cycle.start <= endsOn && endsOn < cycle.end
+      ? { ...cycle, end: endsOn }
+      : cycle;
   }
 
   /** Las congelaciones del plan como rangos de días (inclusive). */

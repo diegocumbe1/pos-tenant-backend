@@ -103,3 +103,64 @@ export function usedInCycle(
     used: days.filter((d) => d >= cycle.start && d <= cycle.end).length,
   };
 }
+
+/** Un plan con fechas: lo que se eligió al venderlo o renovarlo. */
+export type PlanSpan = {
+  id: string;
+  start: string;
+  end: string;
+  freezes?: FreezeRange[];
+};
+
+/** Un tramo del estado de cuenta. `planId` null = sin plan esos días. */
+export type AccountPeriod = {
+  start: string;
+  end: string;
+  planId: string | null;
+  /** Días sin plan cortados por el inicio del siguiente (menos de un mes). */
+  partial: boolean;
+};
+
+/** Días sueltos al final de un plan (30 días en febrero) que no son otro mes. */
+const TAIL_DAYS = 3;
+
+/**
+ * El estado de cuenta partido en tramos seguidos, desde `from` hasta hoy. Manda
+ * lo que se eligió: un plan del 20-nov al 11-dic es un tramo que cierra el
+ * 11-dic, no el 19. Un plan de varios meses se parte por mes de plan, y los
+ * días sin plan van de mes en mes hasta que empiece el siguiente.
+ */
+export function accountPeriods(
+  plans: PlanSpan[],
+  from: string,
+  today: string,
+): AccountPeriod[] {
+  const periods: AccountPeriod[] = [];
+  let cursor = from;
+  while (cursor <= today) {
+    const day = cursor;
+    // Si dos planes se cruzan, el que empezó de último.
+    const plan = plans
+      .filter((p) => p.start <= day && day <= p.end)
+      .sort((a, b) => b.start.localeCompare(a.start))[0];
+    let end: string;
+    let partial = false;
+    if (plan) {
+      end = planCycle(plan.start, day, plan.freezes).end;
+      if (addDay(end, TAIL_DAYS) >= plan.end) end = plan.end;
+    } else {
+      end = previousDay(addMonthsDay(day, 1));
+      const next = plans
+        .map((p) => p.start)
+        .filter((start) => start > day)
+        .sort()[0];
+      if (next && next <= end) {
+        end = previousDay(next);
+        partial = true;
+      }
+    }
+    periods.push({ start: day, end, planId: plan?.id ?? null, partial });
+    cursor = addDay(end, 1);
+  }
+  return periods;
+}
