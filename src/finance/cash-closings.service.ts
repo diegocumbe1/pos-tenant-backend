@@ -43,6 +43,7 @@ import {
 } from './closing-window';
 import {
   AssignAccountDto,
+  ClosingCoverageDto,
   ClosingLineDto,
   ClosingPreviewDto,
   CreateClosingDto,
@@ -309,7 +310,9 @@ export class CashClosingsService {
       pendingCOP: entry.pendingCOP,
       expectedAtCloseCOP: entry.expectedAtCloseCOP,
       differenceAtCloseCOP: entry.differenceAtCloseCOP,
-      collectedCOP: entry.collectedCOP,
+      // Lo cobrado ese día; lo de días sin cerrar va en `carried`.
+      collectedCOP: entry.collectedCOP - (entry.carried?.collectedCOP ?? 0),
+      carried: entry.carried,
       unassignedNetCOP: entry.unassignedNetCOP,
       assumedCOP: assumed.get(entry.id) ?? 0,
       lines: entry.lines,
@@ -498,7 +501,7 @@ export class CashClosingsService {
       string,
       { category: string; direction: string; amountCOP: number; count: number }
     >();
-    for (const row of entry.rows) {
+    for (const row of entry.ownRows) {
       const key = `${row.direction}|${row.category}`;
       const item = composition.get(key) ?? {
         category: row.category,
@@ -522,9 +525,9 @@ export class CashClosingsService {
       composition: [...composition.values()].sort(
         (a, b) => b.amountCOP - a.amountCOP,
       ),
-      collectedByMethod: collectedByMethod(entry.rows),
-      days: dailyBreakdown(entry.rows, entry.day),
-      movements: entry.rows
+      collectedByMethod: collectedByMethod(entry.ownRows),
+      days: dailyBreakdown(entry.ownRows, entry.day),
+      movements: entry.ownRows
         .filter((r) => r.origin !== 'SALES')
         .sort((a, b) => b.at.getTime() - a.at.getTime())
         .slice(0, 300)
@@ -635,7 +638,7 @@ export class CashClosingsService {
     const loaded = await this.loadChain(ctx, accounts, inputs);
     let { chain } = loaded;
     let entry = chain.find((e) => e.id === PREVIEW_ID)!;
-    // Banco con "lo que entró hoy": se vuelve saldo y se calcula otra vez.
+    // Banco con "lo que entró ese día": se vuelve saldo y se calcula otra vez.
     if (lines.some((l) => l.salesInCOP !== undefined)) {
       const preview = inputs[inputs.length - 1];
       preview.lines = preview.lines.map((line) => {
@@ -681,6 +684,34 @@ export class CashClosingsService {
         );
       }
     }
+  }
+
+  /**
+   * Antes de contar: desde cuándo cubre, qué días quedaron sin cerrar en medio
+   * y con cuánto arranca cada cuenta. No dice cuánto debe haber.
+   */
+  async coverage(ctx: TenantContext, dto: ClosingCoverageDto) {
+    const accounts = await this.accounts(ctx);
+    const { entry, chain } = await this.simulate(ctx, {
+      ...dto,
+      kind: dto.kind ?? 'DAY',
+      lines: accounts.map((a) => ({ accountId: a.id, countedCOP: 0 })),
+    });
+    const previous = chain[chain.indexOf(entry) - 1];
+    return {
+      day: entry.day,
+      previousClosedAt: entry.previousClosedAt?.toISOString() ?? null,
+      carried: entry.carried,
+      opening: accounts.map((a) => ({
+        accountId: a.id,
+        openingCOP: previous
+          ? (previous.lines.find((l) => l.accountId === a.id)?.countedCOP ??
+              0) +
+            (entry.carried?.lines.find((l) => l.accountId === a.id)?.netCOP ??
+              0)
+          : null,
+      })),
+    };
   }
 
   /** "Revisar": muestra si cuadra y qué pudo pasar, sin guardar nada. */

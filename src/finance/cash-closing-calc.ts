@@ -90,7 +90,27 @@ export interface ChainEntry {
   /** Lo que se movió sin decir de qué cuenta: entra al total, no a una cuenta. */
   unassignedNetCOP: number;
   lines: ChainLine[];
+  /** Todo lo que se movió desde el cierre anterior: de aquí sale lo esperado. */
   rows: CashMovement[];
+  /** Lo del día que se cierra. Por semana o rango es igual a `rows`. */
+  ownRows: CashMovement[];
+  /** Lo de antes de ese día que nadie contó. null = no quedó nada en medio. */
+  carried: CarriedOver | null;
+}
+
+/**
+ * Días sin cerrar en medio de dos cierres. Un cierre de un día solo muestra lo
+ * suyo; esto se suma a "había al empezar" para que la cuenta siga completa.
+ */
+export interface CarriedOver {
+  days: DayBreakdown[];
+  /** Los que no tienen ningún cierre: se pueden cerrar después u omitir. */
+  skippedDays: string[];
+  /** Entró menos salió. */
+  netCOP: number;
+  collectedCOP: number;
+  /** Cuánto cambió cada cuenta en esos días, con traslados. */
+  lines: Array<{ accountId: string; netCOP: number }>;
 }
 
 const net = (row: CashMovement) =>
@@ -187,6 +207,51 @@ function inWindow(
   return covers(current, at) && !(previous && covers(previous, at));
 }
 
+/** Los cierres por semana o rango abarcan varios días a propósito. */
+const coversOneDay = (kind?: string | null) =>
+  !kind || kind === 'DAY' || kind === 'SHIFT';
+
+const instantDay = (at: Date) =>
+  isDateOnly(at) ? calendarDayCO(at) : businessDayOf(at);
+
+/** Una cuenta cobrada a las 12:13 a. m. es de lo vendido esa noche. */
+const rowDay = (row: CashMovement) => row.businessDay ?? instantDay(row.at);
+
+/** Aparta lo que es de días anteriores al que se está cerrando. */
+function splitCarried(
+  closing: { day: string; kind?: string | null },
+  previous: { day: string } | null,
+  rows: CashMovement[],
+  transfers: TransferInput[],
+  accounts: ClosingAccount[],
+): Pick<ChainEntry, 'ownRows' | 'carried'> {
+  // El primer cierre recoge todo el historial: no hay un "antes" que apartar.
+  if (!previous || !coversOneDay(closing.kind)) {
+    return { ownRows: rows, carried: null };
+  }
+  const before = rows.filter((r) => rowDay(r) < closing.day);
+  const moved = transfers.filter((t) => instantDay(t.occurredAt) < closing.day);
+  if (!before.length && !moved.length) return { ownRows: rows, carried: null };
+  // Lo que pagó el dueño no toca la caja: ese día no hay plata que contar.
+  const touched = new Set(before.filter((r) => !r.outsideBusiness).map(rowDay));
+  const { byAccount } = netByAccount(before, moved, accounts);
+  return {
+    ownRows: rows.filter((r) => rowDay(r) >= closing.day),
+    carried: {
+      days: dailyBreakdown(before),
+      skippedDays: [...touched].filter((d) => d > previous.day).sort(),
+      netCOP: before.reduce((s, r) => s + net(r), 0),
+      collectedCOP: before
+        .filter((r) => r.origin === 'SALES')
+        .reduce((s, r) => s + net(r), 0),
+      lines: [...byAccount].map(([accountId, netCOP]) => ({
+        accountId,
+        netCOP,
+      })),
+    },
+  };
+}
+
 /** Recorre los cierres en orden: cada uno parte de lo que contó el anterior. */
 export function computeChain(
   closings: ClosingInput[],
@@ -255,18 +320,19 @@ export function computeChain(
         };
       }),
       rows: windowRows,
+      ...splitCarried(closing, previous, windowRows, windowTransfers, accounts),
     });
   });
   return entries;
 }
 
-/** Lo cobrado por ventas que cayó en una cuenta dentro de un cierre. */
+/** Lo cobrado por ventas que cayó en una cuenta el día (o el rango) del cierre. */
 export function salesInto(
   entry: ChainEntry,
   accountId: string,
   accounts: ClosingAccount[],
 ): number {
-  return entry.rows
+  return entry.ownRows
     .filter(
       (r) =>
         r.origin === 'SALES' &&
@@ -278,7 +344,7 @@ export function salesInto(
 }
 
 /**
- * Del "entró hoy" al saldo: lo que Lynko esperaba en la cuenta, cambiando lo
+ * Del "entró ese día" al saldo: lo que Lynko esperaba en la cuenta, cambiando lo
  * cobrado por lo que se dijo que llegó. Así solo se revisan las transferencias
  * de clientes; gastos y traslados de esa cuenta se toman como anotados.
  */
@@ -611,10 +677,7 @@ export function dailyBreakdown(
   const days = new Map<string, DayBreakdown>();
   for (const row of rows) {
     if (row.origin === 'RECONCILIATION') continue;
-    // Una cuenta cobrada a las 12:13 a. m. es de lo vendido esa noche.
-    const own =
-      row.businessDay ??
-      (isDateOnly(row.at) ? calendarDayCO(row.at) : businessDayOf(row.at));
+    const own = rowDay(row);
     const day = closingDay && own > closingDay ? closingDay : own;
     const item = days.get(day) ?? {
       day,
@@ -825,6 +888,20 @@ export function closingHints(ctx: HintContext): ClosingHint[] {
 
   const expenses = entry.rows.filter((r) => r.origin === 'EXPENSE');
   const dayOf = (row: CashMovement) => calendarDayCO(row.at);
+
+  const skipped = entry.carried?.skippedDays ?? [];
+  if (skipped.length) {
+    const many = skipped.length > 1;
+    hints.push({
+      code: 'SKIPPED_DAYS',
+      confidence: 'MEDIUM',
+      title: many
+        ? 'Puede venir de los días que no se cerraron'
+        : 'Puede venir del día que no se cerró',
+      detail: `Nadie contó la caja el ${skipped.join(', ')}. Lynko arranca con lo que tiene anotado de ${many ? 'esos días' : 'ese día'}: si ahí faltó o sobró plata, aparece en este cierre.`,
+      action: 'NONE',
+    });
+  }
 
   if (diff > 0) {
     // Sobra plata: algo se anotó como salida y no salió, o entró sin anotarse.

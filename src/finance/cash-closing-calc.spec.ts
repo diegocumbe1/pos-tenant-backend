@@ -884,3 +884,102 @@ describe('cobros de agenda por medios digitales', () => {
     ]);
   });
 });
+
+describe('un cierre de un día con días sin cerrar en medio', () => {
+  const rows = [
+    sale('2026-12-22', 400_000),
+    sale('2026-12-22', 300_000, 'TRANSFER'),
+    expense('2026-12-22', 30_000, { moneyAccountId: 'cash' }),
+    sale('2026-12-23', 600_000),
+    sale('2026-12-23', 100_000, 'TRANSFER'),
+    expense('2026-12-23', 10_000, { moneyAccountId: 'cash' }),
+  ];
+  const first = closing('a', '2026-12-21', 200_000, 1_000_000);
+  // 200.000 + 400.000 − 30.000 + 600.000 − 10.000
+  const second = closing('b', '2026-12-23', 1_160_000, 1_400_000);
+  const run = (kind?: string, extra: ClosingInput[] = []) =>
+    computeChain([first, ...extra, { ...second, kind }], rows, [], accounts);
+
+  it('muestra solo lo suyo y arrastra lo del día omitido', () => {
+    const entry = run('DAY')[1];
+    expect(entry.differenceCOP).toBe(0);
+    expect(dailyBreakdown(entry.ownRows, entry.day)).toEqual([
+      {
+        day: '2026-12-23',
+        cashSalesCOP: 600_000,
+        otherSalesCOP: 100_000,
+        expensesCOP: 10_000,
+        otherNetCOP: 0,
+      },
+    ]);
+    expect(entry.carried).toMatchObject({
+      skippedDays: ['2026-12-22'],
+      netCOP: 670_000,
+      collectedCOP: 700_000,
+      lines: [
+        { accountId: 'cash', netCOP: 370_000 },
+        { accountId: 'bank', netCOP: 300_000 },
+      ],
+    });
+  });
+
+  it('el gasto descuenta el día que se le puso', () => {
+    const entry = run('DAY')[1];
+    const spent = (list: CashMovement[]) =>
+      list.filter((r) => r.direction === 'OUT').map((r) => r.amountCOP);
+    expect(spent(entry.ownRows)).toEqual([10_000]);
+    expect(entry.carried!.days[0].expensesCOP).toBe(30_000);
+  });
+
+  it('en el banco se escribe solo lo que entró ese día', () => {
+    const entry = run('DAY')[1];
+    expect(balanceFromSalesIn(entry, 'bank', 100_000, accounts)).toBe(
+      1_400_000,
+    );
+  });
+
+  it('cerrar después el día omitido lo saca del siguiente', () => {
+    const late = closing('m', '2026-12-22', 570_000, 1_300_000);
+    const chain = run('DAY', [late]);
+    expect(chain.map((e) => e.id)).toEqual(['a', 'm', 'b']);
+    expect(chain[2].carried).toBeNull();
+    expect(chain[2].differenceCOP).toBe(0);
+  });
+
+  it('por semana o rango todo es del cierre', () => {
+    const entry = run('WEEK')[1];
+    expect(entry.carried).toBeNull();
+    expect(entry.ownRows).toHaveLength(rows.length);
+  });
+
+  it('si no cuadra, avisa que puede venir del día omitido', () => {
+    const chain = computeChain(
+      [first, closing('b', '2026-12-23', 1_100_000, 1_400_000)],
+      rows,
+      [],
+      accounts,
+    );
+    const codes = closingHints({
+      entry: chain[1],
+      accounts,
+      pendingSuggestedCOP: 0,
+      templates: [],
+      previous: [chain[0]],
+      formatCOP: cop,
+    }).map((h) => h.code);
+    expect(codes).toContain('SKIPPED_DAYS');
+  });
+
+  it('un día en que solo pagó el dueño no se pide cerrar', () => {
+    const entry = computeChain(
+      [first, second],
+      [
+        expense('2026-12-22', 50_000, { outsideBusiness: true }),
+        sale('2026-12-23', 1_000),
+      ],
+      [],
+      accounts,
+    )[1];
+    expect(entry.carried!.skippedDays).toEqual([]);
+  });
+});

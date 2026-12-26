@@ -31,6 +31,7 @@ import { CashClosingsService } from './cash-closings.service';
 import {
   AccountsByDayQueryDto,
   AssignAccountDto,
+  ClosingCoverageDto,
   ClosingPreviewDto,
   CreateClosingDto,
   CreateMoneyAccountDto,
@@ -93,6 +94,18 @@ export class CashClosingsController {
     @Body() dto: UpdateMoneyAccountDto,
   ) {
     return this.cash.updateAccount(ctx, id, dto);
+  }
+
+  @Get('closings/coverage')
+  @RequirePermissions('restaurant:finance:write')
+  @ApiOperation({
+    summary: 'Qué cubriría un cierre y qué días quedaron sin cerrar en medio',
+  })
+  coverage(
+    @CurrentTenant() ctx: TenantContext,
+    @Query() query: ClosingCoverageDto,
+  ) {
+    return this.cash.coverage(ctx, query);
   }
 
   @Post('closings/preview')

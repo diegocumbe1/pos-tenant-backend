@@ -101,13 +101,28 @@ export class ClosingLineDto {
   keepCOP?: number;
 
   /**
-   * Banco o billetera: lo que entró hoy por transferencias de clientes, en vez
+   * Banco o billetera: lo que entró ese día por transferencias de clientes, en vez
    * del saldo. Lynko arma el saldo con lo que traía y lo que se movió aparte.
    */
   @IsOptional()
   @IsInt()
   @Min(0)
   salesInCOP?: number;
+}
+
+/** Qué periodo cubriría un cierre, antes de contar. */
+export class ClosingCoverageDto {
+  @IsOptional()
+  @Matches(DAY)
+  day?: string;
+
+  @IsOptional()
+  @Matches(TIME)
+  time?: string;
+
+  @IsOptional()
+  @IsIn(CLOSING_KINDS as unknown as string[])
+  kind?: ClosingKind;
 }
 
 export class ClosingPreviewDto {
