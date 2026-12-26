@@ -9,6 +9,7 @@ import {
   differenceRows,
   monthlyHistory,
   pendingDifference,
+  rowAccount,
   splitBase,
   type ClosingInput,
 } from './cash-closing-calc';
@@ -852,5 +853,34 @@ describe('pista de gasto repetido', () => {
       'DUPLICATE_EXPENSE',
     );
     expect(codes({ outsideBusiness: true })).not.toContain('DUPLICATE_EXPENSE');
+  });
+});
+
+describe('cobros de agenda por medios digitales', () => {
+  it.each(['BREB', 'NEQUI', 'DAVIPLATA', 'QR', 'WALLET:Nu'])(
+    '%s cae en la cuenta de las transferencias',
+    (method) => {
+      expect(rowAccount(sale('2026-12-20', 50000, method), accounts)).toBe(
+        'bank',
+      );
+    },
+  );
+
+  it('efectivo sigue en efectivo, y mixto no se adivina', () => {
+    expect(rowAccount(sale('2026-12-20', 50000, 'CASH'), accounts)).toBe(
+      'cash',
+    );
+    expect(rowAccount(sale('2026-12-20', 50000, 'MIXED'), accounts)).toBeNull();
+  });
+
+  it('el desglose conserva el medio con el que se cobró', () => {
+    const rows = [
+      sale('2026-12-20', 50000, 'NEQUI'),
+      sale('2026-12-20', 30000, 'TRANSFER'),
+    ];
+    expect(collectedByMethod(rows).map((r) => r.method)).toEqual([
+      'NEQUI',
+      'TRANSFER',
+    ]);
   });
 });

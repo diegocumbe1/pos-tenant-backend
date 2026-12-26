@@ -129,6 +129,18 @@ export function collectedByMethod(
   return [...byMethod.values()].sort((a, b) => b.amountCOP - a.amountCOP);
 }
 
+/**
+ * Medios digitales que solo usa la agenda. Son transferencias: caen donde caen
+ * ellas, sin perder el nombre con el que se cobró.
+ */
+function accountMethod(method: string): string {
+  const m = method.toUpperCase();
+  return ['BREB', 'NEQUI', 'DAVIPLATA', 'QR'].includes(m) ||
+    m.startsWith('WALLET:')
+    ? 'TRANSFER'
+    : m;
+}
+
 /** Un cobro sin cuenta explícita cae en la cuenta por defecto de su medio. */
 export function rowAccount(
   row: CashMovement,
@@ -138,7 +150,7 @@ export function rowAccount(
   if (row.origin !== 'SALES' || row.direction !== 'IN' || !row.method) {
     return null;
   }
-  const method = row.method.toUpperCase();
+  const method = accountMethod(row.method);
   return accounts.find((a) => a.defaultForMethods.includes(method))?.id ?? null;
 }
 
