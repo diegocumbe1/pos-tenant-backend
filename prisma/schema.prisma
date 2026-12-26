@@ -2240,6 +2240,7 @@ enum LedgerEntryType {
   LOAN // préstamo
   BONUS // incentivo / abono
   DEDUCTION // descuento
+  SETTLEMENT // total real del mes: reemplaza el aproximado del contrato
 }
 
 enum PaymentMethod {

@@ -7,7 +7,10 @@ import { LedgerEntryType, Prisma, StaffLedgerEntry } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { addCalendarDaysCO, calendarDayCO } from '../common/date.util';
 import {
+  duePerPayDay,
   expectedPerPayDay,
+  monthLedger,
+  payDaysInMonth,
   payDaysOf,
   unpaidOccurrences,
 } from './payroll-schedule';
@@ -143,10 +146,16 @@ export class StaffCompensationService {
         where: {
           tenantId: ctx.tenantId,
           staffId: { in: profiles.map((p) => p.staffId) },
-          type: 'PAYMENT',
           period: { gte: lookback.slice(0, 7) },
         },
-        select: { staffId: true, period: true, staffName: true },
+        select: {
+          staffId: true,
+          period: true,
+          staffName: true,
+          type: true,
+          amount: true,
+          date: true,
+        },
       }),
     ]);
     const names = new Map<string, string>([
@@ -157,17 +166,27 @@ export class StaffCompensationService {
 
     const rows = profiles.flatMap((profile) => {
       const startDay = profile.payStartDate ?? calendarDayCO(profile.createdAt);
-      const perPeriod = new Map<string, number>();
-      for (const pay of payments) {
-        if (pay.staffId !== profile.staffId) continue;
-        perPeriod.set(pay.period, (perPeriod.get(pay.period) ?? 0) + 1);
-      }
       const schedule = {
         payFrequency: profile.payFrequency,
         payDays: payDaysOf(profile.payFrequency, profile.payDays),
         startDay,
       };
       const amount = expectedPerPayDay(profile);
+      // Solo un fijo o por horas dice de antemano cuánto suma el mes entero.
+      const monthKnown = profile.contractType !== 'COMMISSION';
+      const own = payments.filter((x) => x.staffId === profile.staffId);
+      const perPeriod = new Map<string, number>();
+      const amounts = new Map<string, number | null>();
+      for (const period of new Set(own.map((x) => x.period))) {
+        const month = duePerPayDay(
+          monthLedger(own.filter((x) => x.period === period)),
+          payDaysInMonth(schedule, period).length,
+          amount,
+          monthKnown,
+        );
+        perPeriod.set(period, month.covered);
+        amounts.set(period, month.amount);
+      }
       return unpaidOccurrences(schedule, lookback, to, perPeriod).map(
         (occurrence) => ({
           staffId: profile.staffId,
@@ -176,7 +195,9 @@ export class StaffCompensationService {
           occurrence,
           period: occurrence.slice(0, 7),
           frequency: profile.payFrequency,
-          amountCOP: amount,
+          amountCOP: amounts.has(occurrence.slice(0, 7))
+            ? amounts.get(occurrence.slice(0, 7))!
+            : amount,
           status:
             occurrence < today
               ? ('OVERDUE' as const)
@@ -247,7 +268,44 @@ export class StaffCompensationService {
   }
 
   addLedgerEntry(ctx: TenantContext, dto: CreateLedgerEntryDto) {
+    const isSettlement = dto.type === 'SETTLEMENT';
+    if (!isSettlement && dto.amount < 1) {
+      throw new BadRequestException('Escribe el valor');
+    }
+    if (isSettlement && (dto.note?.trim().length ?? 0) < 3) {
+      throw new BadRequestException('Escribe por qué cambió el total');
+    }
+    if (dto.date && dto.date > calendarDayCO(new Date())) {
+      throw new BadRequestException('La fecha del pago no puede ser futura');
+    }
     return this.prisma.$transaction(async (tx) => {
+      const settlement = isSettlement
+        ? { amount: dto.amount, note: dto.note! }
+        : dto.settlement;
+      if (settlement) {
+        // Un solo total por persona y mes: el nuevo reemplaza al anterior.
+        await tx.staffLedgerEntry.deleteMany({
+          where: {
+            tenantId: ctx.tenantId,
+            staffId: dto.staffId,
+            period: dto.period,
+            type: 'SETTLEMENT',
+          },
+        });
+        const settled = await tx.staffLedgerEntry.create({
+          data: {
+            tenantId: ctx.tenantId,
+            branchId: dto.branchId ?? ctx.branchId ?? null,
+            staffId: dto.staffId,
+            staffName: dto.staffName,
+            type: 'SETTLEMENT',
+            amount: settlement.amount,
+            period: dto.period,
+            note: settlement.note.trim(),
+          },
+        });
+        if (isSettlement) return settled;
+      }
       const entry = await tx.staffLedgerEntry.create({
         data: {
           tenantId: ctx.tenantId,
@@ -268,6 +326,7 @@ export class StaffCompensationService {
           coversFrom: dto.coversFrom ? new Date(dto.coversFrom) : null,
           coversTo: dto.coversTo ? new Date(dto.coversTo) : null,
           note: dto.note ?? null,
+          ...(dto.date ? { date: ledgerDate(dto.date) } : {}),
         },
       });
       await this.syncPayrollExpense(tx, ctx, entry, dto);
@@ -290,6 +349,12 @@ export class StaffCompensationService {
       });
       if (!current) throw new NotFoundException('Ledger entry not found');
       const type = dto.type ?? current.type;
+      // El total del mes se define de nuevo o se borra; no es un movimiento.
+      if (type === 'SETTLEMENT' || current.type === 'SETTLEMENT') {
+        throw new BadRequestException(
+          'El total del mes se cambia definiéndolo de nuevo',
+        );
+      }
       // Incentivo y descuento no tienen medio de pago: no salió plata.
       const disbursing = DISBURSING_TYPES.includes(type);
       const method = dto.method !== undefined ? dto.method : current.method;

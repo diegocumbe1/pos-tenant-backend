@@ -1,4 +1,5 @@
 import { LedgerEntryType, PaymentMethod } from '@prisma/client';
+import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsDateString,
@@ -9,7 +10,25 @@ import {
   Matches,
   MaxLength,
   Min,
+  MinLength,
+  ValidateNested,
 } from 'class-validator';
+
+/**
+ * Total real del mes, antes de incentivos y descuentos: reemplaza lo que daba
+ * el contrato. Puede ser 0 (ese mes no trabajó).
+ */
+export class MonthSettlementDto {
+  @IsInt()
+  @Min(0)
+  amount!: number;
+
+  /** Por qué cambió. Obligatorio: es lo que explica la diferencia después. */
+  @IsString()
+  @MinLength(3)
+  @MaxLength(600)
+  note!: string;
+}
 
 /** Body de POST /staff/ledger. */
 export class CreateLedgerEntryDto {
@@ -31,8 +50,9 @@ export class CreateLedgerEntryDto {
   @IsEnum(LedgerEntryType)
   type!: LedgerEntryType;
 
+  /** Solo SETTLEMENT puede ser 0 (lo valida el servicio). */
   @IsInt()
-  @Min(1)
+  @Min(0)
   amount!: number;
 
   /** Período de nómina YYYY-MM. */
@@ -58,8 +78,19 @@ export class CreateLedgerEntryDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(300)
+  @MaxLength(600)
   note?: string;
+
+  /** Día en que se hizo (YYYY-MM-DD). Sin él, ahora. */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'date must be YYYY-MM-DD' })
+  date?: string;
+
+  /** Con un pago: deja definido el total real del mes en la misma operación. */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => MonthSettlementDto)
+  settlement?: MonthSettlementDto;
 
   /** De qué cuenta del negocio salió (Caja). null = sin decir. */
   @IsOptional()

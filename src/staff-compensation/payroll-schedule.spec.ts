@@ -1,3 +1,4 @@
+import { duePerPayDay, monthLedger } from './payroll-schedule';
 import {
   expectedPerPayDay,
   payDaysInMonth,
@@ -52,5 +53,39 @@ describe('expectedPerPayDay', () => {
     expect(expectedPerPayDay({ ...base, contractType: 'HOURLY', hourlyRate: 10000, expectedHoursPerPeriod: 20 })).toBe(200000);
     expect(expectedPerPayDay({ ...base, baseAmount: 0, contractType: 'COMMISSION' })).toBeNull();
     expect(expectedPerPayDay({ ...base, contractType: 'COMMISSION' })).toBe(500000);
+  });
+});
+
+describe('total real del mes', () => {
+  const at = new Date('2026-12-15T17:00:00Z');
+  const row = (type: any, amount: number, date = at) => ({ type, amount, date });
+
+  it('toma el último total definido y separa los ajustes', () => {
+    const m = monthLedger([
+      row('PAYMENT', 150000), row('BONUS', 20000), row('DEDUCTION', 5000),
+      row('SETTLEMENT', 300000), row('SETTLEMENT', 318000, new Date('2026-12-20T17:00:00Z')),
+    ]);
+    expect(m).toEqual({ payments: 1, disbursed: 150000, adjustments: 15000, settled: 318000 });
+  });
+
+  it('pagado el total definido, el mes no queda por pagar', () => {
+    const m = monthLedger([row('PAYMENT', 300000), row('SETTLEMENT', 300000)]);
+    expect(duePerPayDay(m, 2, 168000, true).covered).toBe(2);
+    // Un mes en 0 (no trabajó) tampoco.
+    expect(duePerPayDay(monthLedger([row('SETTLEMENT', 0)]), 2, 168000, true).covered).toBe(2);
+  });
+
+  it('una quincena distinta deja la otra con lo que falta', () => {
+    const m = monthLedger([row('PAYMENT', 150000), row('SETTLEMENT', 318000)]);
+    expect(duePerPayDay(m, 2, 168000, true)).toEqual({ covered: 1, amount: 168000 });
+  });
+
+  it('un solo pago por todo el mes cubre las dos quincenas', () => {
+    expect(duePerPayDay(monthLedger([row('PAYMENT', 336000)]), 2, 168000, true).covered).toBe(2);
+    expect(duePerPayDay(monthLedger([row('PAYMENT', 168000)]), 2, 168000, true).covered).toBe(1);
+  });
+
+  it('en comisión sin total definido sigue contando pagos', () => {
+    expect(duePerPayDay(monthLedger([row('PAYMENT', 900000)]), 2, 100000, false)).toEqual({ covered: 1, amount: 100000 });
   });
 });

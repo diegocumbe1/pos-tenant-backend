@@ -1,4 +1,4 @@
-import { ContractType, PayFrequency } from '@prisma/client';
+import { ContractType, LedgerEntryType, PayFrequency } from '@prisma/client';
 
 /**
  * Calendario de pago de la nómina, como días calendario 'YYYY-MM-DD'. Aritmética
@@ -120,4 +120,65 @@ export function expectedPerPayDay(profile: {
       // base, ese fijo es lo mínimo seguro; sin él, no se sabe de antemano.
       return profile.baseAmount > 0 ? profile.baseAmount : null;
   }
+}
+
+/** Lo que dice el libro de UN mes de una persona. */
+export interface MonthLedger {
+  payments: number;
+  disbursed: number;
+  /** Incentivos menos descuentos. */
+  adjustments: number;
+  /** Total real definido al pagar (sin incentivos ni descuentos). null = no se definió. */
+  settled: number | null;
+}
+
+export function monthLedger(
+  rows: { type: LedgerEntryType; amount: number; date: Date }[],
+): MonthLedger {
+  const sum = (...types: LedgerEntryType[]) =>
+    rows
+      .filter((r) => types.includes(r.type))
+      .reduce((acc, r) => acc + r.amount, 0);
+  const settlement = rows
+    .filter((r) => r.type === 'SETTLEMENT')
+    .sort((a, b) => b.date.getTime() - a.date.getTime())[0];
+  return {
+    payments: rows.filter((r) => r.type === 'PAYMENT').length,
+    disbursed: sum('PAYMENT', 'ADVANCE', 'LOAN'),
+    adjustments: sum('BONUS') - sum('DEDUCTION'),
+    settled: settlement ? settlement.amount : null,
+  };
+}
+
+/**
+ * Cuántas fechas de pago del mes ya quedaron cubiertas y cuánto vale cada una
+ * de las que faltan. Un solo pago por todo el mes cubre las dos quincenas, y un
+ * mes con total definido reparte lo que falta entre las fechas que quedan.
+ */
+export function duePerPayDay(
+  month: MonthLedger,
+  datesInMonth: number,
+  perPayDay: number | null,
+  /** false en comisión: el contrato no dice cuánto suma el mes. */
+  monthKnown: boolean,
+): { covered: number; amount: number | null } {
+  const { payments, disbursed, adjustments, settled } = month;
+  const total =
+    settled !== null
+      ? settled + adjustments
+      : monthKnown && perPayDay !== null
+        ? perPayDay * datesInMonth + adjustments
+        : null;
+  const paidInFull =
+    total !== null &&
+    disbursed >= total &&
+    (settled !== null || payments > 0);
+  if (paidInFull) return { covered: datesInMonth, amount: perPayDay };
+  if (settled !== null && total !== null) {
+    // Falta plata del total definido: queda al menos una fecha pendiente.
+    const covered = Math.min(payments, Math.max(0, datesInMonth - 1));
+    const left = Math.max(1, datesInMonth - covered);
+    return { covered, amount: Math.round((total - disbursed) / left) };
+  }
+  return { covered: payments, amount: perPayDay };
 }
