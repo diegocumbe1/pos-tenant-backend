@@ -61,6 +61,8 @@ export interface ProposalFlow<P extends FlowPayload = FlowPayload> {
     branchId: string | null,
   ): Promise<FlowStep<P>>;
   summary(payload: P): string;
+  /** Cuánta plata mueve, para el tope. Sin esto, el tope no aplica (una cita). */
+  amountCOP?(payload: P): number;
   /** Con el mismo servicio de la pantalla. Lo que lance se le dice a la persona. */
   execute(
     payload: P,

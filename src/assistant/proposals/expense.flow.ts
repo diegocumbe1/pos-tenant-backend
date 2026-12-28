@@ -276,6 +276,10 @@ export class ExpenseFlow implements ProposalFlow<ExpensePayload> {
     };
   }
 
+  amountCOP(payload: ExpensePayload): number {
+    return payload.amountCOP ?? 0;
+  }
+
   summary(payload: ExpensePayload): string {
     return `gasto de ${formatCOP(payload.amountCOP ?? 0)} (${payload.concept ?? 'sin concepto'})`;
   }

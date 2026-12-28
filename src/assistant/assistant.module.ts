@@ -20,6 +20,7 @@ import { WhatsAppInboundService } from './channels/whatsapp-inbound.service';
 import { ConversationService } from './conversation/conversation.service';
 import { IdentityResolverService } from './identity/identity-resolver.service';
 import { IntentResolverService } from './intents/intent-resolver.service';
+import { AgentProposalsController } from './proposals/agent-proposals.controller';
 import { AgentProposalsService } from './proposals/agent-proposals.service';
 import { ClaudeAskService } from './llm/claude-ask.service';
 import { AppointmentClockFlow } from './proposals/appointment-clock.flow';
@@ -49,7 +50,7 @@ import { RetailSaleFlow } from './proposals/retail-sale.flow';
     // plataforma y se maneja desde el backoffice.
     PlatformMessagingModule,
   ],
-  controllers: [WhatsAppAgentController],
+  controllers: [WhatsAppAgentController, AgentProposalsController],
   providers: [
     // Sin dependencias propias: se declara aquí para que el controlador del
     // agente pueda usarlo sin importar PlatformModule solo por el guard.

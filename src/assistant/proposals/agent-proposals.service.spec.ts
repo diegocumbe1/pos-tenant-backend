@@ -35,6 +35,8 @@ function build(
     accounts?: unknown[];
     branches?: unknown[];
     allowed?: boolean;
+    /** Ajustes del negocio. Por defecto: activado y sin que el tope estorbe. */
+    features?: Record<string, unknown>;
   } = {},
 ) {
   const rows: Record<string, any>[] = [];
@@ -76,8 +78,22 @@ function build(
       rows.filter((r) => matches(r, where)),
     ),
   };
+  const tenant = {
+    id: 't1',
+    name: 'Bella Chic',
+    vertical: { code: 'retail' },
+    plan: 'BASIC',
+    featureOverrides: options.features ?? {
+      whatsappCapture: true,
+      whatsappCaptureMaxCOP: 500_000,
+    },
+  };
   const prisma = {
     agentProposal,
+    tenant: {
+      findUnique: jest.fn().mockResolvedValue(tenant),
+      findUniqueOrThrow: jest.fn().mockResolvedValue(tenant),
+    },
     branch: {
       findMany: jest
         .fn()
@@ -99,7 +115,10 @@ function build(
   const settings = {
     get: jest.fn().mockResolvedValue({ agentCaptureEnabled: true }),
   };
-  const quota = { assertAvailable: jest.fn().mockResolvedValue(undefined) };
+  const quota = {
+    usage: jest.fn().mockResolvedValue({ enabled: true }),
+    assertAvailable: jest.fn().mockResolvedValue(undefined),
+  };
   const service = new AgentProposalsService(
     prisma as never,
     scope as never,
@@ -119,7 +138,18 @@ function build(
     await say('1');
     return rows[rows.length - 1].confirmCode as string;
   };
-  return { service, rows, finance, scope, settings, quota, say, start, draft };
+  return {
+    service,
+    rows,
+    tenant,
+    finance,
+    scope,
+    settings,
+    quota,
+    say,
+    start,
+    draft,
+  };
 }
 
 describe('AgentProposalsService', () => {
@@ -380,6 +410,121 @@ describe('AgentProposalsService', () => {
       const reply = await say(`SI ${code}`, []);
       expect(finance.createExpense).not.toHaveBeenCalled();
       expect(reply!.reply).toContain('No se registró nada');
+    });
+  });
+
+  describe('por negocio', () => {
+    it('de fábrica ningún negocio lo tiene, ni con el interruptor general', async () => {
+      const { start, rows } = build({ features: {} });
+      expect((await start('gasté 50 mil en domicilios')).reply).toContain(
+        'no tiene activado registrar por WhatsApp',
+      );
+      expect(rows).toHaveLength(0);
+    });
+
+    it('si se apaga con un borrador abierto, el código ya no sirve', async () => {
+      const { draft, say, tenant, finance } = build();
+      const code = await draft();
+      tenant.featureOverrides = {};
+      expect((await say(`SI ${code}`))!.reply).toContain('no tiene activado');
+      expect(finance.createExpense).not.toHaveBeenCalled();
+    });
+
+    it('funciona aunque no tenga Pregúntale a Lynko; con él, respeta el cupo', async () => {
+      const { start, quota } = build();
+      quota.usage.mockResolvedValue({ enabled: false });
+      quota.assertAvailable.mockRejectedValue(new Error('cupo'));
+      expect((await start('gasté 50 mil en domicilios')).action).toBe(
+        'CLARIFY',
+      );
+      quota.usage.mockResolvedValue({ enabled: true });
+      await expect(start('gasté 50 mil en domicilios')).rejects.toThrow('cupo');
+    });
+  });
+
+  describe('tope', () => {
+    const ctx = (over = {}) =>
+      ({
+        userId: 'u1',
+        tenantId: 't1',
+        accessibleBranches: ['b1'],
+        ...over,
+      }) as never;
+    const low = {
+      whatsappCapture: true,
+      whatsappCaptureMaxCOP: 49_999,
+    };
+
+    it('justo en el tope se confirma con código', async () => {
+      const { draft, rows } = build({
+        features: { ...low, whatsappCaptureMaxCOP: 50_000 },
+      });
+      await draft();
+      expect(rows[0].preview).toContain('Responde SI');
+    });
+
+    it('por encima manda el enlace y el SI no registra', async () => {
+      const { draft, say, rows, finance } = build({ features: low });
+      const code = await draft();
+      expect(rows[0].preview).toContain('/app/borrador/p1');
+      expect(rows[0].preview).not.toContain(`Responde SI`);
+      expect((await say(`SI ${code}`))!.reply).toContain('/app/borrador/p1');
+      expect((await say('si'))!.reply).toContain('/app/borrador/p1');
+      expect(finance.createExpense).not.toHaveBeenCalled();
+      expect(rows[0].status).toBe('PENDING');
+    });
+
+    it('sin definir el tope, todo lo que mueve plata va por la app', async () => {
+      const { draft, rows } = build({ features: { whatsappCapture: true } });
+      await draft();
+      expect(rows[0].preview).toContain('/app/borrador/p1');
+    });
+
+    it('si el tope baja después, el código viejo tampoco registra', async () => {
+      const { draft, say, tenant, finance } = build();
+      const code = await draft();
+      tenant.featureOverrides = low;
+      expect((await say(`SI ${code}`))!.reply).toContain('/app/borrador/');
+      expect(finance.createExpense).not.toHaveBeenCalled();
+    });
+
+    it('la app lo registra una sola vez', async () => {
+      const { draft, service, finance } = build({ features: low });
+      await draft();
+      const view = await service.viewInApp(ctx(), 'p1');
+      expect(view.text).toContain('50.000');
+      expect(view.text).not.toContain('Responde');
+      await Promise.all([
+        service.confirmInApp(ctx(), 'p1'),
+        service.confirmInApp(ctx(), 'p1'),
+      ]);
+      expect(finance.createExpense).toHaveBeenCalledTimes(1);
+      expect((await service.viewInApp(ctx(), 'p1')).status).toBe('CONFIRMED');
+      expect((await service.rejectInApp(ctx(), 'p1')).status).toBe('CONFIRMED');
+    });
+
+    it('otra cuenta u otro negocio no lo ven', async () => {
+      const { draft, service } = build({ features: low });
+      await draft();
+      for (const over of [{ userId: 'u2' }, { tenantId: 't2' }]) {
+        await expect(service.confirmInApp(ctx(over), 'p1')).rejects.toThrow(
+          'No encontramos',
+        );
+      }
+    });
+
+    it('sin permiso o vencido no se registra desde la app', async () => {
+      const { draft, service, finance, scope, rows } = build({ features: low });
+      await draft();
+      scope.assertPermission.mockImplementation(() => {
+        throw new ForbiddenException();
+      });
+      expect((await service.confirmInApp(ctx(), 'p1')).message).toContain(
+        'no tiene permiso',
+      );
+      rows[0].expiresAt = new Date(Date.now() - 1);
+      expect((await service.confirmInApp(ctx(), 'p1')).status).toBe('EXPIRED');
+      expect(finance.createExpense).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,5 +1,11 @@
 import { randomInt } from 'crypto';
-import { HttpException, Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   AgentProposal,
   AgentProposalStatus,
@@ -8,11 +14,14 @@ import {
 } from '@prisma/client';
 import { MessagingSettingsService } from '../../platform-messaging/services/messaging-settings.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { TenantContext } from '../../auth/types/tenant-context.interface';
+import { formatCOP } from '../../common/date.util';
 import { AssistantScopeService } from '../assistant-scope.service';
 import { AgentAction } from '../agent/agent.types';
 import { AgentIntent } from '../intents/intent-resolver.service';
 import { AssistantQuotaService } from '../telemetry/assistant-quota.service';
 import { AppointmentClockFlow } from './appointment-clock.flow';
+import { CapturePolicy, capturePolicyOf } from './capture-policy';
 import { ExpenseFlow } from './expense.flow';
 import { normalizeCommand, parseProposalCommand } from './proposal-commands';
 import {
@@ -39,7 +48,28 @@ interface Identified {
   externalUserId: string;
 }
 
+/** Lo que ve la pantalla de confirmación de la app. */
+export interface ProposalView {
+  id: string;
+  status: AgentProposalStatus;
+  /** El borrador, sin las instrucciones de WhatsApp. */
+  text: string;
+  /** Qué botón mostrar: "Registrar gasto de $ 900.000 en arriendo". */
+  summary: string;
+  expiresAt: string;
+  /** Solo si ya no se puede confirmar, o el resultado al confirmar. */
+  message?: string;
+}
+
 const TTL_MS = 10 * 60_000;
+/** Más largo: hay que abrir la app y quizá iniciar sesión. */
+const APP_TTL_MS = 30 * 60_000;
+
+const appLink = (id: string) =>
+  `${(process.env.PUBLIC_APP_URL || 'https://uselynko.com').replace(/\/+$/, '')}/app/borrador/${id}`;
+
+const notActive = (name: string) =>
+  `${name} no tiene activado registrar por WhatsApp. Por ahora hazlo desde la app.`;
 
 const clockCO = (date: Date) =>
   date.toLocaleTimeString('es-CO', {
@@ -185,12 +215,15 @@ export class AgentProposalsService {
         scope,
       );
     }
+    if (!(await this.policy(scope.business.id)).enabled) {
+      return this.say(notActive(scope.business.name), scope);
+    }
     const refused = flow.guard(scope);
     if (refused) return this.say(refused, scope);
     if (!(await hasPermission(this.scope, scope, flow.permission))) {
       return this.say(flow.permissionDenied, scope);
     }
-    await this.quota.assertAvailable(scope.business.id, scope.business.name);
+    await this.assertQuota(scope);
 
     // Un borrador a medias es uno solo: empezar otro descarta el anterior.
     await this.prisma.agentProposal.updateMany({
@@ -290,18 +323,30 @@ export class AgentProposalsService {
       };
     }
 
-    const expiresAt = new Date(Date.now() + TTL_MS);
+    const policy = await this.policy(row.tenantId);
+    const inApp = this.needsApp(flow, step.payload, policy);
+    const expiresAt = new Date(Date.now() + (inApp ? APP_TTL_MS : TTL_MS));
     const code = await this.newCode(row);
     const what = flow.summary(step.payload);
     const preview = [
       ...step.lines,
-      '',
-      `Código de este borrador: *${code}*`,
-      `Solo sirve para ${flow.words.this} ${what}.`,
-      `Vence a las ${clockCO(expiresAt)}`,
-      '',
-      `Responde SI ${code} para ${flow.words.verb}`,
-      `Responde NO ${code} para cancelarlo`,
+      ...(inApp
+        ? [
+            '',
+            this.appOnlyText(row.id, policy),
+            `Vence a las ${clockCO(expiresAt)}`,
+            '',
+            `Responde NO ${code} para cancelarlo`,
+          ]
+        : [
+            '',
+            `Código de este borrador: *${code}*`,
+            `Solo sirve para ${flow.words.this} ${what}.`,
+            `Vence a las ${clockCO(expiresAt)}`,
+            '',
+            `Responde SI ${code} para ${flow.words.verb}`,
+            `Responde NO ${code} para cancelarlo`,
+          ]),
     ].join('\n');
     await this.prisma.agentProposal.update({
       where: { id: row.id },
@@ -352,6 +397,23 @@ export class AgentProposalsService {
         `El borrador ${code} (${what}) lo pidió otra cuenta o ya no tienes acceso a ese negocio. No se registró nada.`,
       );
     }
+    const policy = await this.policy(row.tenantId);
+    if (!policy.enabled) return this.say(notActive(scope.business.name), scope);
+    // Se mira otra vez: el tope pudo bajar después de armar el borrador.
+    if (this.needsApp(flow, row.payload as FlowPayload, policy)) {
+      return this.say(this.appOnlyText(row.id, policy), scope);
+    }
+    return this.run(row, flow, scope, code);
+  }
+
+  /** Permiso, reclamo y ejecución. Igual por WhatsApp que por la app. */
+  private async run(
+    row: AgentProposal,
+    flow: ProposalFlow<any>,
+    scope: ProposalScope,
+    code: string,
+  ): Promise<ProposalReply> {
+    const what = this.summaryOf(row);
     const allowedBranch =
       scope.actor.isRoot ||
       (!!row.branchId && scope.actor.accessibleBranches.includes(row.branchId));
@@ -380,7 +442,9 @@ export class AgentProposalsService {
       },
     });
     if (!claimed.count) {
-      const fresh = await this.byCode(who, code);
+      const fresh = await this.prisma.agentProposal.findFirst({
+        where: { id: row.id },
+      });
       return this.say(this.deadText(fresh ?? row, code), scope);
     }
 
@@ -416,6 +480,93 @@ export class AgentProposalsService {
         scope,
       );
     }
+  }
+
+  // ─── Confirmar en la app ──────────────────────────────────────────────────
+  // Solo la cuenta que lo pidió, y parada en ese negocio. A cualquier otra se le
+  // dice que no existe.
+
+  async viewInApp(ctx: TenantContext, id: string): Promise<ProposalView> {
+    return this.viewOf(await this.ownRow(ctx, id));
+  }
+
+  async confirmInApp(ctx: TenantContext, id: string): Promise<ProposalView> {
+    const row = await this.ownRow(ctx, id);
+    if (row.status !== AgentProposalStatus.PENDING) return this.viewOf(row);
+    const business = await this.prisma.tenant.findUniqueOrThrow({
+      where: { id: ctx.tenantId },
+      select: { id: true, name: true, vertical: { select: { code: true } } },
+    });
+    const name = business.name.trim();
+    const on =
+      (await this.enabled(row.channel)) &&
+      (await this.policy(row.tenantId)).enabled;
+    if (!on) throw new ConflictException(notActive(name));
+
+    const done = await this.run(
+      row,
+      this.flowOf(row),
+      {
+        business: { ...business, name },
+        actor: {
+          id: ctx.userId,
+          email: ctx.email,
+          name: ctx.name,
+          tenantId: ctx.tenantId,
+          roleId: ctx.roleId,
+          roleCode: ctx.roleCode,
+          isRoot: ctx.isRoot,
+          isPlatformAdmin: false,
+          passwordSetAt: null,
+          accessibleBranches: ctx.accessibleBranches,
+        },
+      },
+      row.confirmCode as string,
+    );
+    return { ...this.viewOf(await this.ownRow(ctx, id)), message: done.reply };
+  }
+
+  async rejectInApp(ctx: TenantContext, id: string): Promise<ProposalView> {
+    const row = await this.ownRow(ctx, id);
+    // Condicionado al estado: no puede cancelar algo que se acaba de registrar.
+    await this.prisma.agentProposal.updateMany({
+      where: { id: row.id, status: AgentProposalStatus.PENDING },
+      data: { status: AgentProposalStatus.REJECTED },
+    });
+    return this.viewOf(await this.ownRow(ctx, id));
+  }
+
+  private async ownRow(ctx: TenantContext, id: string): Promise<AgentProposal> {
+    const row = await this.prisma.agentProposal.findFirst({
+      where: { id, tenantId: ctx.tenantId, requestedById: ctx.userId },
+    });
+    if (!row || row.status === AgentProposalStatus.COLLECTING) {
+      throw new NotFoundException(
+        'No encontramos este borrador en el negocio y la cuenta con que entraste.',
+      );
+    }
+    if (
+      row.status === AgentProposalStatus.PENDING &&
+      row.expiresAt <= new Date()
+    ) {
+      await this.setStatus(row.id, AgentProposalStatus.EXPIRED);
+      return { ...row, status: AgentProposalStatus.EXPIRED };
+    }
+    return row;
+  }
+
+  private viewOf(row: AgentProposal): ProposalView {
+    return {
+      id: row.id,
+      status: row.status,
+      // Lo que sigue del primer renglón en blanco son instrucciones del chat.
+      text: (row.preview ?? '').split('\n\n')[0],
+      summary: this.summaryOf(row),
+      expiresAt: row.expiresAt.toISOString(),
+      ...(row.status === AgentProposalStatus.PENDING
+        ? {}
+        : { message: this.deadText(row, row.confirmCode ?? '') }),
+    };
   }
 
   private async reject(who: Identified, code: string): Promise<ProposalReply> {
@@ -462,6 +613,10 @@ export class AgentProposalsService {
     if (!open.length) return null;
     if (open.length > 1) return this.say(this.listText(open, scopes));
     const [row] = open;
+    const policy = await this.policy(row.tenantId);
+    if (this.needsApp(this.flowOf(row), row.payload as FlowPayload, policy)) {
+      return this.say(this.appOnlyText(row.id, policy));
+    }
     return this.say(
       `¿Confirmas ${this.flowOf(row).words.the} ${this.summaryOf(row)}? Responde SI ${row.confirmCode}.`,
     );
@@ -506,6 +661,40 @@ export class AgentProposalsService {
         ...(open.length ? [this.listText(open, scopes)] : []),
       ].join('\n'),
     );
+  }
+
+  // ─── Activación y tope por negocio ────────────────────────────────────────
+
+  private policy(tenantId: string): Promise<CapturePolicy> {
+    return capturePolicyOf(this.prisma, tenantId);
+  }
+
+  private needsApp(
+    flow: ProposalFlow<any>,
+    payload: FlowPayload,
+    { maxCOP }: CapturePolicy,
+  ): boolean {
+    if (maxCOP === null || !flow.amountCOP) return false;
+    return flow.amountCOP(payload) > maxCOP;
+  }
+
+  private appOnlyText(id: string, { maxCOP }: CapturePolicy): string {
+    const why = maxCOP
+      ? `Pasa de ${formatCOP(maxCOP)}, así que se confirma en la app:`
+      : 'Se confirma en la app:';
+    return `${why}\n${appLink(id)}`;
+  }
+
+  /**
+   * El cupo de consultas también cuenta aquí. Pero registrar tiene su propio
+   * interruptor: que el negocio no tenga "Pregúntale a Lynko" (en agenda viene
+   * apagado) no puede impedir lo que el backoffice sí le encendió.
+   */
+  private async assertQuota({ business }: ProposalScope): Promise<void> {
+    const usage = await this.quota.usage(business.id);
+    if (usage.enabled) {
+      await this.quota.assertAvailable(business.id, business.name);
+    }
   }
 
   // ─── Textos ───────────────────────────────────────────────────────────────

@@ -708,6 +708,11 @@ export class RetailSaleFlow implements ProposalFlow<RetailSalePayload> {
     };
   }
 
+  /** El total, no el abono: lo que queda debiendo también es un compromiso. */
+  amountCOP(payload: RetailSalePayload): number {
+    return payload.totalCOP ?? 0;
+  }
+
   summary(payload: RetailSalePayload): string {
     const who = payload.customerName ? ` a ${payload.customerName}` : '';
     return `venta de ${formatCOP(payload.totalCOP ?? 0)}${who}`;

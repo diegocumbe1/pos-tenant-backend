@@ -116,6 +116,15 @@ function build(
       findMany: jest.fn().mockResolvedValue([{ id: 'b1', name: 'Centro' }]),
     },
     moneyAccount: { findMany: jest.fn().mockResolvedValue([]) },
+    tenant: {
+      findUnique: jest.fn().mockResolvedValue({
+        plan: 'BASIC',
+        featureOverrides: {
+          whatsappCapture: true,
+          whatsappCaptureMaxCOP: 10_000_000,
+        },
+      }),
+    },
   };
   const scope = {
     contextFor: jest.fn().mockResolvedValue({
@@ -154,7 +163,10 @@ function build(
     prisma as never,
     scope as never,
     { get: jest.fn() } as never,
-    { assertAvailable: jest.fn() } as never,
+    {
+      usage: jest.fn().mockResolvedValue({ enabled: true }),
+      assertAvailable: jest.fn(),
+    } as never,
     new ExpenseFlow(prisma as never, scope as never, {} as never),
     flow,
     { kind: 'appointment_clock' } as never,

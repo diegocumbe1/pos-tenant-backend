@@ -31,6 +31,11 @@ export const PLAN_FEATURES = {
     // IA / consumo
     aiChat: false,
     aiChatMonthlyLimit: 0,
+    // Registrar por WhatsApp con Alex. Nadie lo trae de fábrica: se enciende por
+    // negocio (override) o por plan desde el backoffice. El tope es en pesos: por
+    // encima se confirma en la app. 0 = todo lo que mueve plata va por la app.
+    whatsappCapture: false,
+    whatsappCaptureMaxCOP: 0,
     // Personalización
     menuBuilder: false,
     themeCustomization: false,
@@ -70,6 +75,8 @@ export const PLAN_FEATURES = {
     aiChat: true,
     // ≈ 3 consultas al día. No hay LLM: el tope cuida la carga del servidor.
     aiChatMonthlyLimit: 100,
+    whatsappCapture: false,
+    whatsappCaptureMaxCOP: 0,
     menuBuilder: false,
     themeCustomization: false,
     analytics: true,
@@ -105,6 +112,8 @@ export const PLAN_FEATURES = {
     // ≈ 10 consultas al día. Antes Infinity: sin tope, un solo negocio podía
     // convertir el asistente en carga sostenida.
     aiChatMonthlyLimit: 300,
+    whatsappCapture: false,
+    whatsappCaptureMaxCOP: 0,
     menuBuilder: true,
     themeCustomization: true,
     analytics: true,
