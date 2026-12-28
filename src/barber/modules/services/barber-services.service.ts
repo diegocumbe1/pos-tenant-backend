@@ -4,6 +4,7 @@ import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { calendarDayCO } from '../../../common/date.util';
 import { BarberTenantHelper } from '../../shared/barber-tenant.helper';
+import { appointmentPriceCOP } from '../../shared/duration-price';
 import { BarberAppointmentsService } from '../appointments/barber-appointments.service';
 import {
   CreateBarberServiceDto,
@@ -91,6 +92,9 @@ export class BarberServicesService {
       'Service',
     );
     const category = await this.ensureCategory(ctx, dto.category);
+    if (dto.durationMin !== undefined) {
+      await this.keepBookedPrices(id, dto.durationMin);
+    }
     const updated = await this.prisma.barberService.update({
       where: { id },
       data: {
@@ -143,6 +147,44 @@ export class BarberServicesService {
       });
     }
     return this.toServiceDto(updated);
+  }
+
+  /**
+   * Cambiar la duración base NO puede cambiarle el precio a lo ya agendado.
+   *
+   * Una cita en la duración base no guarda precio (manda el del servicio). Si el
+   * servicio pasa de 60 a 90 min, esa cita de 60 deja de ser "la base" y se
+   * cobraría proporcional: $300.000 pasaban a $200.000 sin que nadie lo pidiera.
+   * Por eso, antes del cambio, se les escribe el precio que ya tenían.
+   */
+  private async keepBookedPrices(serviceId: string, nextDuration: number) {
+    const service = await this.prisma.barberService.findUniqueOrThrow({
+      where: { id: serviceId },
+      select: { durationMin: true, priceCOP: true, durationOptions: true },
+    });
+    if (service.durationMin === nextDuration) return;
+    const booked = await this.prisma.barberAppointment.findMany({
+      where: {
+        serviceId,
+        priceCOP: null,
+        classSessionId: null,
+        status: { notIn: ['CANCELLED', 'REJECTED', 'NO_SHOW'] },
+      },
+      select: { id: true, scheduledAt: true, scheduledEnd: true },
+    });
+    const byPrice = new Map<number, string[]>();
+    for (const a of booked) {
+      const price = appointmentPriceCOP({ ...a, priceCOP: null, service });
+      byPrice.set(price, [...(byPrice.get(price) ?? []), a.id]);
+    }
+    await this.prisma.$transaction(
+      [...byPrice].map(([priceCOP, ids]) =>
+        this.prisma.barberAppointment.updateMany({
+          where: { id: { in: ids }, priceCOP: null },
+          data: { priceCOP },
+        }),
+      ),
+    );
   }
 
   async deleteService(ctx: TenantContext, id: string) {

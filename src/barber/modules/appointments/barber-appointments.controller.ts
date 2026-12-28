@@ -63,6 +63,13 @@ export class BarberAppointmentsController {
     return this.appointmentsService.createAppointment(ctx, dto);
   }
 
+  /** Cuánto duran de verdad los servicios y qué tan puntual empieza cada quien. */
+  @Get('real-times')
+  @RequirePermissions('barber:appointments:read')
+  realTimes(@CurrentTenant() ctx: TenantContext) {
+    return this.clock.realTimes(ctx);
+  }
+
   /** Llegó sin cita: se crea ya en curso, a la hora del servidor. */
   @Post('now')
   @RequirePermissions('barber:appointments:write')

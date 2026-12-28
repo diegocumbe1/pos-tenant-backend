@@ -16,7 +16,12 @@ export type DurationPricedService = {
   durationOptions?: unknown;
 };
 
-type DurationOption = { minutes?: unknown; price?: unknown };
+// Se guarda como `priceCOP` (DurationOptionDto); `price` es el nombre del frontend.
+type DurationOption = {
+  minutes?: unknown;
+  priceCOP?: unknown;
+  price?: unknown;
+};
 
 export function hourlyRateCOP(service: DurationPricedService): number {
   const hours = service.durationMin > 0 ? service.durationMin / 60 : 1;
@@ -32,9 +37,8 @@ export function priceForMinutes(
     ? (service.durationOptions as DurationOption[])
     : [];
   const block = options.find((o) => Number(o?.minutes) === minutes);
-  if (block && typeof block.price === 'number' && block.price >= 0) {
-    return block.price;
-  }
+  const blockPrice = block?.priceCOP ?? block?.price;
+  if (typeof blockPrice === 'number' && blockPrice >= 0) return blockPrice;
   return Math.round((minutes / 60) * hourlyRateCOP(service));
 }
 

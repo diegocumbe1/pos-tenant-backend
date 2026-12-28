@@ -23,6 +23,11 @@ import {
   isInProgressStatus,
   isOpenStatus,
 } from '../../shared/appointment-status';
+import {
+  MIN_SAMPLES,
+  serviceDurations,
+  staffPunctuality,
+} from '../../shared/real-times';
 import { BarberAppointmentsService } from './barber-appointments.service';
 import {
   AppointmentClockDto,
@@ -361,6 +366,48 @@ export class BarberAppointmentClockService {
       });
       return { appointment: updated, followUp };
     });
+  }
+
+  /**
+   * Lo que la agenda aprendió en los últimos 90 días. La puntualidad es de
+   * personas: solo la recibe el dueño.
+   */
+  async realTimes(ctx: TenantContext) {
+    await this.tenantHelper.assertBarberTenant(ctx.tenantId);
+    const settings = await this.prisma.barberSettings.findUnique({
+      where: { branchId: ctx.branchId },
+      select: { bookingMode: true },
+    });
+    const rows = await this.prisma.barberAppointment.findMany({
+      where: {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        classSessionId: null,
+        startedAt: { gte: new Date(Date.now() - 90 * 24 * 60 * MINUTE) },
+      },
+      select: {
+        serviceId: true,
+        staffId: true,
+        startedAt: true,
+        endedAt: true,
+        events: {
+          where: { kind: { in: ['STARTED', 'CREATED'] } },
+          select: { kind: true, detail: true },
+        },
+      },
+      orderBy: { startedAt: 'desc' },
+    });
+    const measured = rows.flatMap((r) =>
+      r.startedAt ? [{ ...r, startedAt: r.startedAt }] : [],
+    );
+    const isOwner = ctx.isRoot || ctx.roleCode === 'OWNER';
+    return {
+      minSamples: MIN_SAMPLES,
+      // En canchas se reserva un bloque: lo que duró no cambia cuánto dura.
+      services:
+        settings?.bookingMode === 'resources' ? [] : serviceDurations(measured),
+      staff: isOwner ? staffPunctuality(measured) : [],
+    };
   }
 
   /**

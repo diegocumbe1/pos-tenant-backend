@@ -44,3 +44,16 @@ describe('precio por duración', () => {
     );
   });
 });
+
+it('usa el precio propio del bloque como se guarda en la base (priceCOP)', () => {
+  const cancha = {
+    priceCOP: 30000,
+    durationMin: 60,
+    durationOptions: [
+      { minutes: 120, priceCOP: 50000 },
+      { minutes: 180, priceCOP: null },
+    ],
+  };
+  expect(priceForMinutes(cancha, 120)).toBe(50000);
+  expect(priceForMinutes(cancha, 180)).toBe(90000);
+});
