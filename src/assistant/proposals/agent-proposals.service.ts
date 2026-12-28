@@ -12,6 +12,7 @@ import { AssistantScopeService } from '../assistant-scope.service';
 import { AgentAction } from '../agent/agent.types';
 import { AgentIntent } from '../intents/intent-resolver.service';
 import { AssistantQuotaService } from '../telemetry/assistant-quota.service';
+import { AppointmentClockFlow } from './appointment-clock.flow';
 import { ExpenseFlow } from './expense.flow';
 import { normalizeCommand, parseProposalCommand } from './proposal-commands';
 import {
@@ -81,8 +82,13 @@ export class AgentProposalsService {
     private readonly quota: AssistantQuotaService,
     expense: ExpenseFlow,
     retailSale: RetailSaleFlow,
+    appointmentClock: AppointmentClockFlow,
   ) {
-    this.flows = { [expense.kind]: expense, [retailSale.kind]: retailSale };
+    this.flows = {
+      [expense.kind]: expense,
+      [retailSale.kind]: retailSale,
+      [appointmentClock.kind]: appointmentClock,
+    };
   }
 
   /**
@@ -134,11 +140,18 @@ export class AgentProposalsService {
             '*Gastos*:',
             'gasté [monto] en [concepto] de [cuenta]',
             'Ejemplo: gasté 50 mil en domicilios de efectivo',
+            '',
+            '*Citas de hoy* (en agenda):',
+            'empieza la cita de Juan',
+            'terminé con Juan a las 3:20',
+            'corre las de Sergio 15 minutos',
           ].join('\n'),
         );
       case 'unsupported':
         return this.say(
-          `Todavía no registro ${command.what === 'cita' ? 'citas' : `un ${command.what}`} por aquí: hazlo desde la app. Lo que sí puedo registrar son ventas y gastos.`,
+          command.what === 'cita'
+            ? 'Todavía no agendo citas nuevas por aquí: hazlo desde la app. Las de hoy sí las puedo empezar, terminar o correr: "empieza la cita de Juan".'
+            : `Todavía no registro un ${command.what} por aquí: hazlo desde la app. Lo que sí puedo registrar son ventas y gastos.`,
         );
       case 'bare_yes': {
         const handled = await this.bareYes(who, input.scopes);

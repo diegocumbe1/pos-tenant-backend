@@ -2129,6 +2129,10 @@ export class RetailSalesService {
           voidedAt: new Date(),
           voidedReason: dto.reason,
           voidedBy: ctx.userId,
+          // Un crédito no se devuelve aquí: lo reversa la financiera.
+          ...(dto.refundMethod && payment.method !== 'FINANCING'
+            ? { refundedAt: new Date(), refundMethod: dto.refundMethod }
+            : {}),
         },
       });
 
@@ -3725,6 +3729,18 @@ export class RetailSalesService {
         detail: { totalCOP: existing.totalCOP, paidCOP: existing.paidCOP },
       });
 
+      if (dto.refundMethod) {
+        await tx.retailSalePayment.updateMany({
+          where: {
+            saleId: id,
+            voidedAt: null,
+            settledAt: { not: null },
+            method: { not: 'FINANCING' },
+          },
+          data: { refundedAt: new Date(), refundMethod: dto.refundMethod },
+        });
+      }
+
       const voided = await tx.retailSale.update({
         where: { id },
         data: {
@@ -4302,6 +4318,7 @@ export class RetailSalesService {
         userName: payment.userName,
         voidedAt: payment.voidedAt,
         voidedReason: payment.voidedReason,
+        refundedAt: payment.refundedAt,
         /** Lo que el negocio dijo que pagó (vacío = sin asignar). */
         allocations: payment.allocations.map((row) => ({
           saleItemId: row.saleItemId,

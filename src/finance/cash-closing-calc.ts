@@ -183,15 +183,16 @@ function accountMethod(method: string): string {
     : m;
 }
 
-/** Un cobro sin cuenta explícita cae en la cuenta por defecto de su medio. */
+/**
+ * Un cobro sin cuenta explícita cae en la cuenta por defecto de su medio. Lo que
+ * se le devuelve a un cliente sale de la misma forma.
+ */
 export function rowAccount(
   row: CashMovement,
   accounts: ClosingAccount[],
 ): string | null {
   if (row.moneyAccountId) return row.moneyAccountId;
-  if (row.origin !== 'SALES' || row.direction !== 'IN' || !row.method) {
-    return null;
-  }
+  if (row.origin !== 'SALES' || !row.method) return null;
   const method = accountMethod(row.method);
   return accounts.find((a) => a.defaultForMethods.includes(method))?.id ?? null;
 }

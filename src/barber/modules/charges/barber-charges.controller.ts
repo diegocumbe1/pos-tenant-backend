@@ -288,7 +288,7 @@ export class BarberChargesController {
     @Param('id') id: string,
     @Body() dto: VoidBarberChargeDto,
   ) {
-    return this.chargesService.voidCharge(ctx, id, dto.reason);
+    return this.chargesService.voidCharge(ctx, id, dto);
   }
 
   @Patch(':id/payments/:paymentId/void')
@@ -299,6 +299,6 @@ export class BarberChargesController {
     @Param('paymentId') paymentId: string,
     @Body() dto: VoidBarberChargeDto,
   ) {
-    return this.chargesService.voidPayment(ctx, id, paymentId, dto.reason);
+    return this.chargesService.voidPayment(ctx, id, paymentId, dto);
   }
 }

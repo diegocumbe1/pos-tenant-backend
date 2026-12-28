@@ -107,6 +107,7 @@ function build(
     quota as never,
     new ExpenseFlow(prisma as never, scope as never, finance as never),
     { kind: 'retail_sale' } as never,
+    { kind: 'appointment_clock' } as never,
   );
   const say = (message: string, scopes = [SCOPE]) =>
     service.handle({ ...WHO, message, intent: 'unknown', scopes });

@@ -479,10 +479,10 @@ export class CashClosingsService {
     };
   }
 
-  /** Gastos, aportes y retiros de un cierre, uno por uno. */
+  /** Gastos, aportes, retiros y devoluciones de un cierre, uno por uno. */
   private movements(entry: ChainEntry, accounts: ClosingAccount[]) {
     return entry.ownRows
-      .filter((r) => r.origin !== 'SALES')
+      .filter((r) => r.category !== 'SALES')
       .sort((a, b) => b.at.getTime() - a.at.getTime())
       .slice(0, 300)
       .map((r) => ({

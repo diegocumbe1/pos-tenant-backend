@@ -37,6 +37,7 @@ export type AgentIntent =
   | 'goodbye'
   | 'capture_expense'
   | 'capture_sale'
+  | 'capture_appointment'
   | 'proposal_command'
   | 'unknown';
 

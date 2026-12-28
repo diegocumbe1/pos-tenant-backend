@@ -11,6 +11,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsEnum,
+  IsIn,
   IsInt,
   IsOptional,
   IsString,
@@ -419,6 +420,16 @@ export class VoidRetailSalePaymentDto {
   @IsString()
   @MaxLength(300)
   reason?: string;
+
+  @ApiPropertyOptional({
+    enum: ['CASH', 'TRANSFER'],
+    description:
+      'Con qué se le devolvió la plata al cliente. Sale de la caja hoy. Sin ' +
+      'esto, el pago fue un error al anotarlo y nunca entró.',
+  })
+  @IsOptional()
+  @IsIn(['CASH', 'TRANSFER'])
+  refundMethod?: 'CASH' | 'TRANSFER';
 }
 
 /** Una anotación a mano en el histórico de la venta, sin más consecuencia. */
@@ -557,6 +568,16 @@ export class VoidRetailSaleDto {
   @IsString()
   @MaxLength(200)
   reason?: string;
+
+  @ApiPropertyOptional({
+    enum: ['CASH', 'TRANSFER'],
+    description:
+      'Con qué se le devolvió la plata al cliente. Sale de la caja hoy. Sin ' +
+      'esto, el pago fue un error al anotarlo y nunca entró.',
+  })
+  @IsOptional()
+  @IsIn(['CASH', 'TRANSFER'])
+  refundMethod?: 'CASH' | 'TRANSFER';
 }
 
 export class EditRetailSaleItemDto {

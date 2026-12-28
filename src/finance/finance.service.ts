@@ -1304,9 +1304,10 @@ export class FinanceService {
 
     const [
       splits,
-      appointments,
       barberPayments,
+      barberRefunds,
       payments,
+      paymentRefunds,
       returns,
       expenses,
       capital,
@@ -1330,22 +1331,32 @@ export class FinanceService {
             },
           })
         : Promise.resolve([]),
-      // Las citas cobradas entran por sus pagos, no aquí.
+      // Una cita terminada sin cobrar NO entra: nadie ha dicho que esa plata
+      // llegó, y contarla se veía como un faltante al cerrar. En Ventas y en el
+      // Dashboard sigue contando como ingreso.
       includeBarber
-        ? this.prisma.barberAppointment.findMany({
-            where: { ...barberServedWhere(ctx, window), charges: { none: {} } },
-            select: {
-              scheduledAt: true,
-              servedAt: true,
-              priceCOP: true,
-              service: { select: { priceCOP: true } },
+        ? this.prisma.barberPayment.findMany({
+            where: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              paidAt: window,
+              // Uno devuelto sí entró: sale el día en que se devolvió.
+              OR: [
+                { voidedAt: null, charge: { voidedAt: null } },
+                { refundedAt: { not: null } },
+              ],
             },
+            select: { paidAt: true, amountCOP: true, method: true },
           })
         : Promise.resolve([]),
       includeBarber
         ? this.prisma.barberPayment.findMany({
-            where: barberPaymentsWhere(ctx, window),
-            select: { paidAt: true, amountCOP: true, method: true },
+            where: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              refundedAt: window,
+            },
+            select: { refundedAt: true, amountCOP: true, refundMethod: true },
           })
         : Promise.resolve([]),
       includeRetail
@@ -1353,11 +1364,23 @@ export class FinanceService {
             where: {
               tenantId: ctx.tenantId,
               branchId: ctx.branchId,
-              voidedAt: null,
               settledAt: window,
-              sale: { status: { not: 'VOIDED' } },
+              OR: [
+                { voidedAt: null, sale: { status: { not: 'VOIDED' } } },
+                { refundedAt: { not: null } },
+              ],
             },
             select: { settledAt: true, amountCOP: true, method: true },
+          })
+        : Promise.resolve([]),
+      includeRetail
+        ? this.prisma.retailSalePayment.findMany({
+            where: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              refundedAt: window,
+            },
+            select: { refundedAt: true, amountCOP: true, refundMethod: true },
           })
         : Promise.resolve([]),
       includeRetail
@@ -1369,7 +1392,12 @@ export class FinanceService {
               returnedAt: window,
               settlement: { in: ['REFUNDED', 'CHARGED'] },
             },
-            select: { returnedAt: true, balanceCOP: true, settlement: true },
+            select: {
+              returnedAt: true,
+              balanceCOP: true,
+              settlement: true,
+              paymentMethod: true,
+            },
           })
         : Promise.resolve([]),
       this.prisma.expense.findMany({
@@ -1454,15 +1482,6 @@ export class FinanceService {
         });
       }
     }
-    for (const appt of appointments) {
-      rows.push({
-        at: servedDate(appt),
-        direction: 'IN',
-        category: 'SALES',
-        origin: 'SALES',
-        amountCOP: appt.priceCOP ?? appt.service?.priceCOP ?? 0,
-      });
-    }
     for (const payment of barberPayments) {
       rows.push({
         at: payment.paidAt,
@@ -1484,6 +1503,18 @@ export class FinanceService {
         method: payment.method,
       });
     }
+    for (const refund of [...barberRefunds, ...paymentRefunds]) {
+      if (!refund.refundedAt) continue;
+      rows.push({
+        at: refund.refundedAt,
+        direction: 'OUT',
+        category: 'SALES_REFUND',
+        origin: 'SALES',
+        amountCOP: refund.amountCOP,
+        method: refund.refundMethod ?? undefined,
+        label: 'Pago anulado: se devolvió la plata',
+      });
+    }
     for (const ret of returns) {
       const amount = Math.abs(ret.balanceCOP);
       if (amount === 0) continue;
@@ -1495,6 +1526,7 @@ export class FinanceService {
               category: 'SALES_REFUND',
               origin: 'SALES',
               amountCOP: amount,
+              method: ret.paymentMethod ?? undefined,
             }
           : {
               at: ret.returnedAt,
@@ -1502,6 +1534,7 @@ export class FinanceService {
               category: 'RETURN_CHARGE',
               origin: 'SALES',
               amountCOP: amount,
+              method: ret.paymentMethod ?? undefined,
             },
       );
     }

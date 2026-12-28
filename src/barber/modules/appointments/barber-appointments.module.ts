@@ -8,6 +8,6 @@ import { BarberAppointmentClockService } from './barber-appointment-clock.servic
   imports: [BarberSharedModule],
   controllers: [BarberAppointmentsController],
   providers: [BarberAppointmentsService, BarberAppointmentClockService],
-  exports: [BarberAppointmentsService],
+  exports: [BarberAppointmentsService, BarberAppointmentClockService],
 })
 export class BarberAppointmentsModule {}

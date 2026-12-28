@@ -1,3 +1,4 @@
+import { BarberAppointmentsModule } from '../barber/modules/appointments/barber-appointments.module';
 import { AssistantTelemetryModule } from './telemetry/telemetry.module';
 import { forwardRef, Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -21,6 +22,7 @@ import { IdentityResolverService } from './identity/identity-resolver.service';
 import { IntentResolverService } from './intents/intent-resolver.service';
 import { AgentProposalsService } from './proposals/agent-proposals.service';
 import { ClaudeAskService } from './llm/claude-ask.service';
+import { AppointmentClockFlow } from './proposals/appointment-clock.flow';
 import { ExpenseFlow } from './proposals/expense.flow';
 import { RetailSaleFlow } from './proposals/retail-sale.flow';
 
@@ -34,6 +36,8 @@ import { RetailSaleFlow } from './proposals/retail-sale.flow';
     // Para registrar ventas por WhatsApp: el cliente se resuelve contra los reales.
     RetailCustomersModule,
     RetailPurchasesModule,
+    // Para empezar, terminar y correr citas por WhatsApp.
+    BarberAppointmentsModule,
     // Para la capacidad de gastos. Ver `AssistantService.expenses`.
     FinanceModule,
     AuthModule,
@@ -57,6 +61,7 @@ import { RetailSaleFlow } from './proposals/retail-sale.flow';
     IntentResolverService,
     ExpenseFlow,
     RetailSaleFlow,
+    AppointmentClockFlow,
     AgentProposalsService,
     LynkoAgentService,
     WhatsAppInboundService,

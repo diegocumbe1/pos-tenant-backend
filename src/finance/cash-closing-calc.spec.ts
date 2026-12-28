@@ -1012,3 +1012,31 @@ describe('QR y transferencia en un cierre', () => {
     ]);
   });
 });
+
+describe('devoluciones a clientes', () => {
+  const refund = (day: string, amountCOP: number, method?: string) => ({
+    at: at(day),
+    direction: 'OUT' as const,
+    category: 'SALES_REFUND',
+    origin: 'SALES' as const,
+    amountCOP,
+    method,
+  });
+
+  it('salen de la cuenta de su medio, y sin medio quedan sin cuenta', () => {
+    expect(rowAccount(refund('2026-12-02', 1), accounts)).toBeNull();
+    expect(rowAccount(refund('2026-12-02', 1, 'CASH'), accounts)).toBe('cash');
+    expect(rowAccount(refund('2026-12-02', 1, 'NEQUI'), accounts)).toBe('bank');
+  });
+
+  it('devolver un pago de un cierre viejo baja la caja de hoy, no la de ese día', () => {
+    const chain = computeChain(
+      [closing('a', '2026-12-01', 75000, 0), closing('b', '2026-12-02', 0, 0)],
+      [sale('2026-12-01', 75000), refund('2026-12-02', 75000, 'CASH')],
+      [],
+      accounts,
+    );
+    expect(chain.map((e) => e.differenceCOP)).toEqual([0, 0]);
+    expect(chain[1].lines[0].expectedCOP).toBe(0);
+  });
+});

@@ -1125,6 +1125,12 @@ model BarberPayment {
   voidedReason String?
   voidedBy     String?
 
+  /// La plata se le devolvió al cliente: sale de la caja ese día, y el pago
+  /// sigue contando en el suyo. NULL en un anulado = fue un error al anotarlo.
+  refundedAt   DateTime?
+  /// CASH | TRANSFER
+  refundMethod String?
+
   createdAt DateTime @default(now())
 
   @@index([tenantId, branchId, paidAt])
@@ -4876,6 +4882,12 @@ model RetailSalePayment {
   voidedAt     DateTime?
   voidedReason String?
   voidedBy     String?
+
+  /// La plata se le devolvió al cliente: sale de la caja ese día, y el pago
+  /// sigue contando en el suyo. NULL en un anulado = fue un error al anotarlo.
+  refundedAt   DateTime?
+  /// CASH | TRANSFER
+  refundMethod String?
 
   /// Pago que cubrió VARIAS ventas de una sola vez.
   ///

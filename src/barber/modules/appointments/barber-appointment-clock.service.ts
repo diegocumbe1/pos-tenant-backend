@@ -14,6 +14,10 @@ import {
   dayStartCO,
   formatCOP,
 } from '../../../common/date.util';
+import {
+  CAPTURE_CHANNEL_LABEL,
+  CaptureOrigin,
+} from '../../../common/capture-origin';
 import { BarberTenantHelper } from '../../shared/barber-tenant.helper';
 import { assertSlotFree, findSlotClashes } from '../../shared/slot-conflict';
 import { minutesBetween, priceForMinutes } from '../../shared/duration-price';
@@ -48,6 +52,14 @@ function delayLabel(minutes: number): string {
   if (minutes === 0) return 'a tiempo';
   return minutes > 0 ? `${minutes} min tarde` : `${-minutes} min antes`;
 }
+
+/** El histórico dice por dónde se hizo cuando no fue en la pantalla. */
+const via = (origin?: CaptureOrigin) =>
+  origin ? ` · por ${CAPTURE_CHANNEL_LABEL[origin.channel]}` : '';
+const originDetail = (origin?: CaptureOrigin) =>
+  origin
+    ? { capturedVia: origin.channel, agentProposalId: origin.proposalId }
+    : {};
 
 /** Cómo estaba la cita antes del toque, para poder deshacerlo. */
 type ClockSnapshot = {
@@ -153,7 +165,12 @@ export class BarberAppointmentClockService {
     return { appointment: created, followUp };
   }
 
-  async start(ctx: TenantContext, id: string, dto: AppointmentClockDto) {
+  async start(
+    ctx: TenantContext,
+    id: string,
+    dto: AppointmentClockDto,
+    origin?: CaptureOrigin,
+  ) {
     const current = await this.loadOwned(ctx, id);
     if (isInProgressStatus(current.status)) {
       throw new BadRequestException('Esta cita ya está en curso.');
@@ -192,12 +209,13 @@ export class BarberAppointmentClockService {
 
       await this.appointments.logAppointmentEvent(tx, ctx, id, {
         kind: 'STARTED',
-        summary: `Empezó a las ${hhmm(at)} (agendada ${hhmm(current.scheduledAt)}, ${delayLabel(delayMin)})`,
+        summary: `Empezó a las ${hhmm(at)} (agendada ${hhmm(current.scheduledAt)}, ${delayLabel(delayMin)})${via(origin)}`,
         detail: {
           from: current.scheduledAt.toISOString(),
           before: snapshot(current),
           to: at.toISOString(),
           delayMin,
+          ...originDetail(origin),
         },
       });
 
@@ -283,7 +301,12 @@ export class BarberAppointmentClockService {
     });
   }
 
-  async finish(ctx: TenantContext, id: string, dto: AppointmentClockDto) {
+  async finish(
+    ctx: TenantContext,
+    id: string,
+    dto: AppointmentClockDto,
+    origin?: CaptureOrigin,
+  ) {
     const current = await this.loadOwned(ctx, id);
     if (isCompletedStatus(current.status)) {
       throw new BadRequestException('Esta cita ya está terminada.');
@@ -342,7 +365,7 @@ export class BarberAppointmentClockService {
 
       await this.appointments.logAppointmentEvent(tx, ctx, id, {
         kind: 'COMPLETED',
-        summary: `Terminó a las ${hhmm(endedAt)} · duró ${realMinutes} min · ${formatCOP(frozenPrice)}`,
+        summary: `Terminó a las ${hhmm(endedAt)} · duró ${realMinutes} min · ${formatCOP(frozenPrice)}${via(origin)}`,
         detail: {
           servedAt: (current.servedAt ?? endedAt).toISOString(),
           startedAt: startedAt.toISOString(),
@@ -352,6 +375,7 @@ export class BarberAppointmentClockService {
           before: snapshot(current),
           priceCOP: frozenPrice,
           costCOP: frozenCost,
+          ...originDetail(origin),
         },
       });
 
@@ -416,7 +440,11 @@ export class BarberAppointmentClockService {
    * con algo que no se mueve (otra persona, otra cancha, una cita confirmada)
    * se reporta y NO se mueve. Nunca se pisa nada en silencio.
    */
-  async shift(ctx: TenantContext, dto: ShiftBarberAppointmentsDto) {
+  async shift(
+    ctx: TenantContext,
+    dto: ShiftBarberAppointmentsDto,
+    origin?: CaptureOrigin,
+  ) {
     if (dto.minutes === 0) {
       throw new BadRequestException('Indica cuántos minutos correrlas.');
     }
@@ -495,11 +523,12 @@ export class BarberAppointmentClockService {
         });
         await this.appointments.logAppointmentEvent(tx, ctx, r.id, {
           kind: 'RESCHEDULED',
-          summary: `Corrida ${dto.minutes > 0 ? '+' : ''}${dto.minutes} min: ${hhmm(r.scheduledAt)} → ${hhmm(start)}`,
+          summary: `Corrida ${dto.minutes > 0 ? '+' : ''}${dto.minutes} min: ${hhmm(r.scheduledAt)} → ${hhmm(start)}${via(origin)}`,
           detail: {
             from: r.scheduledAt.toISOString(),
             to: start.toISOString(),
             minutes: dto.minutes,
+            ...originDetail(origin),
           },
         });
         moved.push(r.id);

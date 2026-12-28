@@ -66,6 +66,12 @@ interface Scope {
 
 const BUSINESS_PREFIX = 'business:';
 
+const CAPTURE_INTENT = {
+  expense: 'capture_expense',
+  retail_sale: 'capture_sale',
+  appointment_clock: 'capture_appointment',
+} as const;
+
 /**
  * Las salidas de un desconocido. No se muestran numeradas —ver
  * `strangerInvite`—, pero se guardan para poder entender un "2".
@@ -409,7 +415,7 @@ export class LynkoAgentService {
           request,
           personId,
           scope,
-          captureKind === 'expense' ? 'capture_expense' : 'capture_sale',
+          CAPTURE_INTENT[captureKind],
           error,
         );
       }

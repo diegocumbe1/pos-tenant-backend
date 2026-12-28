@@ -157,6 +157,7 @@ function build(
     { assertAvailable: jest.fn() } as never,
     new ExpenseFlow(prisma as never, scope as never, {} as never),
     flow,
+    { kind: 'appointment_clock' } as never,
   );
   const biz = options.vertical
     ? {

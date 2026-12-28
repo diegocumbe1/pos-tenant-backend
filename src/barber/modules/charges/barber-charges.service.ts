@@ -36,6 +36,7 @@ import {
   RenewBarberChargeDto,
   SettleBarberSessionsDto,
   UpdateBarberChargeDto,
+  VoidBarberChargeDto,
 } from './dto/barber-charge.dto';
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -1413,8 +1414,7 @@ export class BarberChargesService {
           (m) => m.status === 'OWED' || m.status === 'NOT_CHARGED',
         ).length,
         owedCOP:
-          [...owedCharges.values()].reduce((a, b) => a + b, 0) +
-          notChargedCOP,
+          [...owedCharges.values()].reduce((a, b) => a + b, 0) + notChargedCOP,
       },
     };
   }
@@ -1619,7 +1619,7 @@ export class BarberChargesService {
     return this.findOne(ctx, id);
   }
 
-  async voidCharge(ctx: TenantContext, id: string, reason: string) {
+  async voidCharge(ctx: TenantContext, id: string, dto: VoidBarberChargeDto) {
     const current = await this.findScoped(ctx, id);
     if (current.voidedAt) {
       throw new BadRequestException('El cobro ya está anulado');
@@ -1634,10 +1634,16 @@ export class BarberChargesService {
         where: { id },
         data: {
           voidedAt: new Date(),
-          voidedReason: reason,
+          voidedReason: dto.reason,
           voidedBy: ctx.name,
         },
       });
+      if (dto.refundMethod) {
+        await tx.barberPayment.updateMany({
+          where: { chargeId: id, voidedAt: null },
+          data: { refundedAt: new Date(), refundMethod: dto.refundMethod },
+        });
+      }
       // Anular un cobro agrupado suelta sus citas: vuelven a quedar por cobrar.
       // (Un plan anulado no las suelta: eso sigue siendo decisión manual.)
       if (isGroup) {
@@ -1654,7 +1660,7 @@ export class BarberChargesService {
     ctx: TenantContext,
     id: string,
     paymentId: string,
-    reason: string,
+    dto: VoidBarberChargeDto,
   ) {
     await this.findScoped(ctx, id);
     const payment = await this.prisma.barberPayment.findFirst({
@@ -1667,7 +1673,14 @@ export class BarberChargesService {
     }
     await this.prisma.barberPayment.update({
       where: { id: paymentId },
-      data: { voidedAt: new Date(), voidedReason: reason, voidedBy: ctx.name },
+      data: {
+        voidedAt: new Date(),
+        voidedReason: dto.reason,
+        voidedBy: ctx.name,
+        ...(dto.refundMethod
+          ? { refundedAt: new Date(), refundMethod: dto.refundMethod }
+          : {}),
+      },
     });
     return this.findOne(ctx, id);
   }
@@ -2107,6 +2120,7 @@ export class BarberChargesService {
         userName: p.userName,
         voidedAt: p.voidedAt?.toISOString() ?? null,
         voidedReason: p.voidedReason,
+        refundedAt: p.refundedAt?.toISOString() ?? null,
       })),
     };
   }

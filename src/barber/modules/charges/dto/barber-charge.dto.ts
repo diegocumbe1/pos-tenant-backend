@@ -285,6 +285,14 @@ export class VoidBarberChargeDto {
   @IsString()
   @MinLength(2)
   reason!: string;
+
+  /**
+   * Con qué se le devolvió la plata al cliente. Sale de la caja hoy. Sin esto,
+   * el pago fue un error al anotarlo y nunca entró.
+   */
+  @IsOptional()
+  @IsIn(['CASH', 'TRANSFER'])
+  refundMethod?: 'CASH' | 'TRANSFER';
 }
 
 export class ListBarberChargesQueryDto {
