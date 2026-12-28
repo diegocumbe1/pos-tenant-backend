@@ -26,6 +26,7 @@ import {
 import { BarberAppointmentsService } from './barber-appointments.service';
 import {
   AppointmentClockDto,
+  AttendNowDto,
   ShiftBarberAppointmentsDto,
 } from './dto/barber-appointment.dto';
 
@@ -114,6 +115,38 @@ export class BarberAppointmentClockService {
     private readonly tenantHelper: BarberTenantHelper,
     private readonly appointments: BarberAppointmentsService,
   ) {}
+
+  /**
+   * "Atender ahora": llegó sin cita. Crea la cita ya en curso y dice qué cita
+   * queda esperando: la que venía enseguida, o la que ya debía haber empezado y
+   * no ha llegado.
+   */
+  async attendNow(ctx: TenantContext, dto: AttendNowDto) {
+    const created = await this.appointments.createAppointment(ctx, dto, {
+      startNow: true,
+    });
+    const { confirmed, pending } = await findSlotClashes(this.prisma, {
+      branchId: ctx.branchId,
+      staffId: created.staffId,
+      serviceId: created.serviceId,
+      start: created.scheduledAt,
+      end: created.scheduledEnd,
+      excludeId: created.id,
+    });
+    const waiting = [...confirmed, ...pending]
+      .filter((c) => isOpenStatus(c.status))
+      .map((c) => c.scheduledAt.getTime());
+    const followUp = waiting.length
+      ? await this.laneFollowUp(this.prisma, ctx, {
+          id: created.id,
+          staffId: created.staffId,
+          serviceId: created.serviceId,
+          laneFreeAt: created.scheduledEnd,
+          from: new Date(Math.min(...waiting)),
+        })
+      : null;
+    return { appointment: created, followUp };
+  }
 
   async start(ctx: TenantContext, id: string, dto: AppointmentClockDto) {
     const current = await this.loadOwned(ctx, id);

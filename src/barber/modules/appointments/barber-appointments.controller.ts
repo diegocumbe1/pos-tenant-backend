@@ -21,6 +21,7 @@ import { BarberAppointmentsService } from './barber-appointments.service';
 import { BarberAppointmentClockService } from './barber-appointment-clock.service';
 import {
   AppointmentClockDto,
+  AttendNowDto,
   CancelBarberAppointmentDto,
   CreateBarberAppointmentDto,
   RejectBarberAppointmentDto,
@@ -60,6 +61,13 @@ export class BarberAppointmentsController {
     @Body() dto: CreateBarberAppointmentDto,
   ) {
     return this.appointmentsService.createAppointment(ctx, dto);
+  }
+
+  /** Llegó sin cita: se crea ya en curso, a la hora del servidor. */
+  @Post('now')
+  @RequirePermissions('barber:appointments:write')
+  attendNow(@CurrentTenant() ctx: TenantContext, @Body() dto: AttendNowDto) {
+    return this.clock.attendNow(ctx, dto);
   }
 
   // La agenda sigue la hora real. Con permiso de lectura: el especialista

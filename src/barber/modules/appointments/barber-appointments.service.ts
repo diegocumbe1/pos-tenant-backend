@@ -19,10 +19,15 @@ import {
   priceForMinutes,
   storedPriceForDuration,
 } from '../../shared/duration-price';
+import {
+  isWithinBusinessHours,
+  resolveBusinessHours,
+} from '../../shared/business-hours';
 import { ensureRecurringHorizon } from '../../shared/recurring-horizon';
 import {
   COMPLETED_STATUS_VARIANTS,
   isCompletedStatus,
+  isInProgressStatus,
   isOpenStatus,
 } from '../../shared/appointment-status';
 import {
@@ -52,7 +57,19 @@ export class BarberAppointmentsService {
     });
   }
 
-  async createAppointment(ctx: TenantContext, dto: CreateBarberAppointmentDto) {
+  /**
+   * `startNow` = llegó sin cita y se atiende ya: queda en curso desde este
+   * minuto. Como es registrar lo que está pasando, no la frena una cita que
+   * viene después (eso se resuelve corriéndola); solo la frena que esa persona
+   * o cancha tenga otra EN CURSO.
+   */
+  async createAppointment(
+    ctx: TenantContext,
+    dto: Omit<CreateBarberAppointmentDto, 'scheduledAt'> & {
+      scheduledAt?: string;
+    },
+    { startNow = false }: { startNow?: boolean } = {},
+  ) {
     // Sin cliente: solo dueño o gerente, y con una nota que diga quién es. Lo
     // ideal es registrarlo siempre; esto es para cuando no hay datos todavía.
     const customerId = dto.customerId?.trim() || null;
@@ -85,23 +102,48 @@ export class BarberAppointmentsService {
       select: { durationMin: true, priceCOP: true, durationOptions: true },
     });
     const durationMin = dto.durationMinutes ?? service.durationMin;
-    const scheduledAt = new Date(dto.scheduledAt);
+    const scheduledAt = startNow
+      ? new Date(Math.floor(Date.now() / 60_000) * 60_000)
+      : new Date(dto.scheduledAt ?? '');
+    if (Number.isNaN(scheduledAt.getTime())) {
+      throw new BadRequestException('Indica la fecha y la hora.');
+    }
     const scheduledEnd = new Date(scheduledAt.getTime() + durationMin * 60_000);
     // Reserva por bloques (2 h de cancha): se guarda el precio de ESA duración.
     // En la duración base queda null y manda el precio del servicio.
     const priceCOP = storedPriceForDuration(service, durationMin);
+    // El equipo puede agendar fuera del horario; queda dicho en el histórico.
+    const settings = await this.prisma.barberSettings.findUnique({
+      where: { branchId: ctx.branchId },
+      select: { businessHours: true },
+    });
+    const outside =
+      !!settings &&
+      !isWithinBusinessHours(
+        resolveBusinessHours(settings.businessHours),
+        scheduledAt,
+        scheduledEnd,
+      );
 
     return this.prisma.$transaction(async (tx) => {
       // Misma regla que la reserva pública: el espacio (especialista, o el
       // servicio si no hay especialista) no se puede tomar dos veces.
+      const clashes = await findSlotClashes(tx, {
+        branchId: ctx.branchId,
+        staffId: dto.staffId,
+        serviceId: dto.serviceId,
+        start: scheduledAt,
+        end: scheduledEnd,
+      });
       assertSlotFree(
-        await findSlotClashes(tx, {
-          branchId: ctx.branchId,
-          staffId: dto.staffId,
-          serviceId: dto.serviceId,
-          start: scheduledAt,
-          end: scheduledEnd,
-        }),
+        startNow
+          ? {
+              confirmed: clashes.confirmed.filter((c) =>
+                isInProgressStatus(c.status),
+              ),
+              pending: [],
+            }
+          : clashes,
         { allowOverPending: dto.allowOverPending },
       );
 
@@ -116,14 +158,25 @@ export class BarberAppointmentsService {
           scheduledEnd,
           priceCOP,
           notes,
+          ...(startNow
+            ? { status: 'IN_PROGRESS', startedAt: scheduledAt }
+            : {}),
         },
         include: { customer: true, service: true, staff: true },
       });
 
       await this.logAppointmentEvent(tx, ctx, created.id, {
         kind: 'CREATED',
-        summary: `Agendada para el ${calendarDayCO(scheduledAt)}${customerId ? '' : ' (sin cliente registrado)'}`,
-        detail: { scheduledAt: scheduledAt.toISOString() },
+        summary: `${
+          startNow
+            ? `Atendida sin cita previa: empezó a las ${clockTimeCO(scheduledAt).slice(0, 5)}`
+            : `Agendada para el ${calendarDayCO(scheduledAt)}`
+        }${customerId ? '' : ' (sin cliente registrado)'}${outside ? ' · fuera del horario de atención' : ''}`,
+        detail: {
+          scheduledAt: scheduledAt.toISOString(),
+          ...(startNow ? { walkIn: true } : {}),
+          ...(outside ? { outsideHours: true } : {}),
+        },
       });
 
       return created;

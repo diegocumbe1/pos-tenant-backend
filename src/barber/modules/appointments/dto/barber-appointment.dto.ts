@@ -1,3 +1,4 @@
+import { PickType } from '@nestjs/mapped-types';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -45,6 +46,15 @@ export class CreateBarberAppointmentDto {
   @IsBoolean()
   allowOverPending?: boolean;
 }
+
+/** "Atender ahora": llegó sin cita. La hora la pone el servidor. */
+export class AttendNowDto extends PickType(CreateBarberAppointmentDto, [
+  'customerId',
+  'serviceId',
+  'staffId',
+  'durationMinutes',
+  'notes',
+] as const) {}
 
 export class UpdateBarberAppointmentDto {
   @IsOptional()
