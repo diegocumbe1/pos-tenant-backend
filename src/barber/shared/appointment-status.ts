@@ -25,3 +25,30 @@ export const COMPLETED_STATUS_VARIANTS = [
   'COMPLETED',
   'Completed',
 ];
+
+/**
+ * Abierta = todavía no empieza: agendada, confirmada o por aprobar. Es lo que
+ * se puede empezar o correr de hora.
+ */
+const OPEN_STATUSES = ['scheduled', 'confirmed', 'pending'];
+
+export function isOpenStatus(status: string | null | undefined): boolean {
+  return !!status && OPEN_STATUSES.includes(status.toLowerCase());
+}
+
+export function isInProgressStatus(status: string | null | undefined): boolean {
+  return status?.toLowerCase() === 'in_progress';
+}
+
+/** Variantes literales de "abierta", para los `where` de Prisma. */
+export const OPEN_STATUS_VARIANTS = [
+  'SCHEDULED',
+  'scheduled',
+  'Scheduled',
+  'CONFIRMED',
+  'confirmed',
+  'Confirmed',
+  'PENDING',
+  'pending',
+  'Pending',
+];

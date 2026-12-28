@@ -10,6 +10,8 @@ import {
 import { Prisma } from '@prisma/client';
 import { ensureRecurringHorizon } from '../../shared/recurring-horizon';
 import {
+  DAY_OF_WEEK_ORDER,
+  hhmmToMinutes,
   isWithinBusinessHours,
   resolveBusinessHours,
 } from '../../shared/business-hours';
@@ -30,8 +32,6 @@ type BrochureSettings = Prisma.BarberSettingsGetPayload<{
   };
 }>;
 
-const DEFAULT_DAY_START_MIN = 9 * 60; // 09:00
-const DEFAULT_DAY_END_MIN = 19 * 60; // 19:00
 const SLOT_STEP_MIN = 30;
 
 // ─── Inscripción web ─────────────────────────────────────────────────────────
@@ -254,7 +254,7 @@ export class BarberPublicService {
           : query.serviceId
             ? { serviceId: query.serviceId }
             : {}),
-        status: { notIn: ['CANCELLED', 'REJECTED'] },
+        status: { notIn: ['CANCELLED', 'REJECTED', 'NO_SHOW'] },
         scheduledAt: { lt: to },
         scheduledEnd: { gt: from },
       },
@@ -321,7 +321,8 @@ export class BarberPublicService {
         ...(query.specialistId
           ? { staffId: query.specialistId }
           : { serviceId: query.serviceId }),
-        status: { notIn: ['CANCELLED', 'REJECTED'] },
+        // "No asistió" ya no ocupa: el espacio quedó libre.
+        status: { notIn: ['CANCELLED', 'REJECTED', 'NO_SHOW'] },
         scheduledAt: { lt: dayEnd },
         scheduledEnd: { gt: dayStart },
       },
@@ -339,20 +340,35 @@ export class BarberPublicService {
       );
     }
 
+    // Solo dentro del horario del negocio de ese día. Antes iba de 9:00 a 19:00
+    // fijo y la reserva después se rechazaba por "fuera del horario".
+    const settings = await this.prisma.barberSettings.findUnique({
+      where: { branchId },
+      select: { businessHours: true },
+    });
+    const hours = resolveBusinessHours(settings?.businessHours ?? null);
+    const [y, m, d] = query.date.split('-').map(Number);
+    const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    const ranges = hours[DAY_OF_WEEK_ORDER[(weekday + 6) % 7]] ?? [];
+
     const slots: string[] = [];
     const now = Date.now();
-    for (
-      let minute = DEFAULT_DAY_START_MIN;
-      minute + durationMinutes <= DEFAULT_DAY_END_MIN;
-      minute += SLOT_STEP_MIN
-    ) {
-      const slotStart = this.parseDateBoundary(query.date, minute);
-      const slotEnd = new Date(slotStart.getTime() + durationMinutes * 60_000);
-      if (slotStart.getTime() <= now) continue;
-      const overlaps = appointments.some(
-        (apt) => apt.scheduledAt < slotEnd && apt.scheduledEnd > slotStart,
-      );
-      if (!overlaps) slots.push(slotStart.toISOString());
+    for (const range of ranges) {
+      for (
+        let minute = hhmmToMinutes(range.start);
+        minute + durationMinutes <= hhmmToMinutes(range.end);
+        minute += SLOT_STEP_MIN
+      ) {
+        const slotStart = this.parseDateBoundary(query.date, minute);
+        const slotEnd = new Date(
+          slotStart.getTime() + durationMinutes * 60_000,
+        );
+        if (slotStart.getTime() <= now) continue;
+        const overlaps = appointments.some(
+          (apt) => apt.scheduledAt < slotEnd && apt.scheduledEnd > slotStart,
+        );
+        if (!overlaps) slots.push(slotStart.toISOString());
+      }
     }
 
     return {
@@ -464,7 +480,7 @@ export class BarberPublicService {
       where: {
         branchId,
         ...(staff ? { staffId: staff.id } : { serviceId: service.id }),
-        status: { notIn: ['CANCELLED', 'REJECTED'] },
+        status: { notIn: ['CANCELLED', 'REJECTED', 'NO_SHOW'] },
         scheduledAt: { lt: scheduledEnd },
         scheduledEnd: { gt: scheduledAt },
       },

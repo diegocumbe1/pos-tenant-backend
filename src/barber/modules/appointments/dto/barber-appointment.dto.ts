@@ -1,9 +1,13 @@
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsBoolean,
   IsDateString,
   IsInt,
   IsOptional,
   IsString,
+  Max,
   Min,
   MinLength,
 } from 'class-validator';
@@ -94,6 +98,38 @@ export class UpdateBarberAppointmentServedAtDto {
   @IsString()
   @MinLength(2)
   reason?: string;
+}
+
+/**
+ * Empezar o terminar una cita. Sin `at` es "ahora" (hora del servidor, que es
+ * Colombia). Con `at` se registra algo que ya pasó: "empezó hace 10 minutos".
+ */
+export class AppointmentClockDto {
+  @IsOptional()
+  @IsDateString()
+  at?: string;
+}
+
+/**
+ * Correr varias citas los mismos minutos: "la anterior se atrasó, todas las de
+ * Sergio de hoy van 15 minutos más tarde". La duración no cambia.
+ */
+export class ShiftBarberAppointmentsDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(50)
+  @IsString({ each: true })
+  ids!: string[];
+
+  // Positivo = más tarde. Entre -4 h y +4 h: más que eso no es "se corrió".
+  @IsInt()
+  @Min(-240)
+  @Max(240)
+  minutes!: number;
+
+  @IsOptional()
+  @IsBoolean()
+  allowOverPending?: boolean;
 }
 
 export class CancelBarberAppointmentDto {

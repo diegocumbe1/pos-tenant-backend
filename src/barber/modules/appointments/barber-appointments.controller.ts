@@ -18,10 +18,13 @@ import { PermissionsGuard } from '../../../auth/guards/permissions.guard';
 import { TenantGuard } from '../../../auth/guards/tenant.guard';
 import { TenantContext } from '../../../auth/types/tenant-context.interface';
 import { BarberAppointmentsService } from './barber-appointments.service';
+import { BarberAppointmentClockService } from './barber-appointment-clock.service';
 import {
+  AppointmentClockDto,
   CancelBarberAppointmentDto,
   CreateBarberAppointmentDto,
   RejectBarberAppointmentDto,
+  ShiftBarberAppointmentsDto,
   UpdateBarberAppointmentDto,
   UpdateBarberAppointmentServedAtDto,
 } from './dto/barber-appointment.dto';
@@ -41,6 +44,7 @@ import {
 export class BarberAppointmentsController {
   constructor(
     private readonly appointmentsService: BarberAppointmentsService,
+    private readonly clock: BarberAppointmentClockService,
   ) {}
 
   @Get()
@@ -56,6 +60,45 @@ export class BarberAppointmentsController {
     @Body() dto: CreateBarberAppointmentDto,
   ) {
     return this.appointmentsService.createAppointment(ctx, dto);
+  }
+
+  // La agenda sigue la hora real. Con permiso de lectura: el especialista
+  // puede empezar, terminar y correr SUS citas; con escritura, cualquiera (el
+  // servicio lo decide). Antes de ':id' para que 'shift' no se lea como id.
+  @Post('shift')
+  @RequirePermissions('barber:appointments:read')
+  shift(
+    @CurrentTenant() ctx: TenantContext,
+    @Body() dto: ShiftBarberAppointmentsDto,
+  ) {
+    return this.clock.shift(ctx, dto);
+  }
+
+  @Post(':id/start')
+  @RequirePermissions('barber:appointments:read')
+  start(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: AppointmentClockDto,
+  ) {
+    return this.clock.start(ctx, id, dto);
+  }
+
+  /** Se tocó Empezar o Terminar por error: vuelve a como estaba. */
+  @Post(':id/clock/undo')
+  @RequirePermissions('barber:appointments:read')
+  undo(@CurrentTenant() ctx: TenantContext, @Param('id') id: string) {
+    return this.clock.undo(ctx, id);
+  }
+
+  @Post(':id/finish')
+  @RequirePermissions('barber:appointments:read')
+  finish(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('id') id: string,
+    @Body() dto: AppointmentClockDto,
+  ) {
+    return this.clock.finish(ctx, id, dto);
   }
 
   @Patch(':id')

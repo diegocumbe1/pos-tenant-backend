@@ -23,6 +23,7 @@ import { ensureRecurringHorizon } from '../../shared/recurring-horizon';
 import {
   COMPLETED_STATUS_VARIANTS,
   isCompletedStatus,
+  isOpenStatus,
 } from '../../shared/appointment-status';
 import {
   CancelBarberAppointmentDto,
@@ -158,6 +159,8 @@ export class BarberAppointmentsService {
         servedAt: true,
         scheduledAt: true,
         scheduledEnd: true,
+        startedAt: true,
+        endedAt: true,
         recurringBookingId: true,
       },
     });
@@ -244,6 +247,21 @@ export class BarberAppointmentsService {
     // siempre el del servicio, o sea el de un solo bloque).
     const frozenPrice = priceAfterMove ?? priceForMinutes(service, nextMinutes);
 
+    // Las horas reales acompañan la corrección a mano: volver a "confirmada"
+    // las borra, y mover una que ya empezó o terminó las corrige.
+    const realTimes: { startedAt?: Date | null; endedAt?: Date | null } =
+      isOpenStatus(dto.status)
+        ? { startedAt: null, endedAt: null }
+        : {
+            ...(current.startedAt && !sameStart
+              ? { startedAt: nextStart }
+              : {}),
+            ...(current.endedAt &&
+            nextEnd.getTime() !== current.scheduledEnd.getTime()
+              ? { endedAt: nextEnd }
+              : {}),
+          };
+
     return this.prisma.$transaction(async (tx) => {
       if (moves && !freesSlot && !extendsStartedSession) {
         assertSlotFree(
@@ -273,6 +291,7 @@ export class BarberAppointmentsService {
               ? nextEnd
               : undefined,
           status: dto.status,
+          ...realTimes,
           notes: dto.notes,
           ...(reprice && !completesNow ? { priceCOP: priceAfterMove } : {}),
           ...(completesNow
@@ -578,7 +597,8 @@ export class BarberAppointmentsService {
    * guarda por nombre además de por id, porque el histórico no puede depender de
    * que el usuario siga existiendo.
    */
-  private logAppointmentEvent(
+  // Público: también lo usa BarberAppointmentClockService (empezar/terminar).
+  logAppointmentEvent(
     tx: Prisma.TransactionClient,
     ctx: TenantContext,
     appointmentId: string,
