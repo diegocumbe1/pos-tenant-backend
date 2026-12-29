@@ -98,6 +98,16 @@ export class FinanceController {
     return this.capital.createRepayments(ctx, dto);
   }
 
+  /** Borra el pago completo al que pertenece ese abono. */
+  @Delete('capital/repayments/:movementId')
+  @RequirePermissions('restaurant:finance:write')
+  removeLoanRepayment(
+    @CurrentTenant() ctx: TenantContext,
+    @Param('movementId') movementId: string,
+  ) {
+    return this.capital.removeRepayment(ctx, movementId);
+  }
+
   @Patch('capital/movements/:id')
   @RequirePermissions('restaurant:finance:write')
   updateCapitalMovement(

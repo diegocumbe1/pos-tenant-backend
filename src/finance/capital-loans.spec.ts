@@ -1,5 +1,9 @@
 import { CapitalMovement } from '@prisma/client';
-import { loanLedger, repaymentSplitError } from './capital.service';
+import {
+  loanLedger,
+  repaymentGroups,
+  repaymentSplitError,
+} from './capital.service';
 
 let seq = 0;
 const movement = (over: Partial<CapitalMovement>): CapitalMovement => ({
@@ -131,5 +135,34 @@ describe('repaymentSplitError', () => {
         repaymentSplitError([ahorro], [{ movementId, amountCOP: 1 }]),
       ).toContain('no es un préstamo');
     }
+  });
+});
+
+describe('repaymentGroups', () => {
+  const at = (ms: number) => new Date(Date.parse('2026-12-29T17:00:00Z') + ms);
+  const abono = (amountCOP: number, ms: number, userId = 'u1') =>
+    movement({
+      kind: 'LOAN_REPAYMENT',
+      amountCOP,
+      userId,
+      createdAt: at(ms),
+    });
+
+  it('junta las partes de un pago aunque difieran en milisegundos', () => {
+    const parts = [abono(74_000, 0), abono(184_000, 120), abono(7_000, 260)];
+    const groups = repaymentGroups([...parts].reverse());
+    const group = groups.get(parts[2].id);
+    expect(group?.totalCOP).toBe(265_000);
+    expect(group?.movementIds).toEqual(parts.map((p) => p.id));
+  });
+
+  it('no junta pagos distintos ni de otra persona', () => {
+    const groups = repaymentGroups([
+      abono(120_000, 0),
+      abono(281_000, 40_000),
+      abono(50_000, 100, 'u2'),
+      movement({ kind: 'OWNER_WITHDRAWAL', userId: 'u1', createdAt: at(0) }),
+    ]);
+    expect(groups.size).toBe(0);
   });
 });

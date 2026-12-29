@@ -190,6 +190,60 @@ export function loanLedger(capital: CapitalMovement[]) {
   };
 }
 
+/** Más que lo que tarda guardar un reparto; menos que llenar otra vez el formulario. */
+const SAME_PAYMENT_MS = 5_000;
+
+export interface RepaymentGroup {
+  id: string;
+  totalCOP: number;
+  movementIds: string[];
+}
+
+/**
+ * Qué abonos fueron UN SOLO pago repartido entre varios préstamos ("265.000 a
+ * TC Paola" = 74.000 + 184.000 + 7.000). Se reconocen porque se registraron en
+ * la misma operación: `createRepayments` les pone el mismo `createdAt`. Los
+ * primeros repartos quedaron con milisegundos de diferencia, de ahí el margen.
+ *
+ * Un abono que fue a un solo préstamo no aparece en el mapa.
+ */
+export function repaymentGroups(
+  movements: Array<
+    Pick<CapitalMovement, 'id' | 'kind' | 'amountCOP' | 'createdAt' | 'userId'>
+  >,
+): Map<string, RepaymentGroup> {
+  const sorted = movements
+    .filter((m) => m.kind === 'LOAN_REPAYMENT')
+    .sort(
+      (a, b) =>
+        (a.userId ?? '').localeCompare(b.userId ?? '') ||
+        a.createdAt.getTime() - b.createdAt.getTime() ||
+        a.id.localeCompare(b.id),
+    );
+  const byMovement = new Map<string, RepaymentGroup>();
+  let start = 0;
+  for (let i = 1; i <= sorted.length; i++) {
+    const first = sorted[start];
+    const same =
+      i < sorted.length &&
+      sorted[i].userId === first.userId &&
+      sorted[i].createdAt.getTime() - first.createdAt.getTime() <
+        SAME_PAYMENT_MS;
+    if (same) continue;
+    const parts = sorted.slice(start, i);
+    if (parts.length > 1) {
+      const group: RepaymentGroup = {
+        id: first.id,
+        totalCOP: parts.reduce((s, p) => s + p.amountCOP, 0),
+        movementIds: parts.map((p) => p.id),
+      };
+      for (const part of parts) byMovement.set(part.id, group);
+    }
+    start = i;
+  }
+  return byMovement;
+}
+
 /**
  * Por qué no se puede registrar este reparto de un abono; `null` si está bien.
  * Cada parte va a un préstamo distinto que exista y no pasa lo que le falta.
@@ -242,7 +296,8 @@ export class CapitalService {
       orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
       include: WITH_ALLOCATIONS,
     });
-    return rows.map((row) => this.toDto(row));
+    const groups = repaymentGroups(rows);
+    return rows.map((row) => this.toDto(row, groups.get(row.id)));
   }
 
   async create(ctx: TenantContext, dto: CreateCapitalMovementDto) {
@@ -319,6 +374,8 @@ export class CapitalService {
       const problem = repaymentSplitError(capital, dto.splits);
       if (problem) throw new BadRequestException(problem);
       const rows: CapitalMovement[] = [];
+      // El mismo instante en todas: es lo que las une como un solo pago.
+      const createdAt = new Date();
       for (const split of dto.splits) {
         rows.push(
           await tx.capitalMovement.create({
@@ -334,13 +391,37 @@ export class CapitalService {
               moneyAccountId: accountId ?? null,
               note: dto.note?.trim() || null,
               source: 'MANUAL',
+              createdAt,
             },
           }),
         );
       }
       return rows;
     });
-    return created.map((row) => this.toDto(row));
+    const groups = repaymentGroups(created);
+    return created.map((row) => this.toDto(row, groups.get(row.id)));
+  }
+
+  /** Borra un pago completo: todas las partes en que se repartió, o ninguna. */
+  async removeRepayment(ctx: TenantContext, movementId: string) {
+    const scope = {
+      tenantId: ctx.tenantId,
+      branchId: ctx.branchId,
+      deletedAt: null,
+      kind: 'LOAN_REPAYMENT' as const,
+    };
+    const rows = await this.prisma.capitalMovement.findMany({ where: scope });
+    if (!rows.some((row) => row.id === movementId)) {
+      throw new NotFoundException('Ese abono no existe');
+    }
+    const ids = repaymentGroups(rows).get(movementId)?.movementIds ?? [
+      movementId,
+    ];
+    await this.prisma.capitalMovement.updateMany({
+      where: { ...scope, id: { in: ids } },
+      data: { deletedAt: new Date() },
+    });
+    return { ok: true, removed: ids.length };
   }
 
   async update(ctx: TenantContext, id: string, dto: UpdateCapitalMovementDto) {
@@ -917,6 +998,8 @@ export class CapitalService {
           amountCOP: number;
           paidFromBusiness: boolean;
           note: string | null;
+          /** Si fue parte de un pago repartido, de cuánto fue el pago. */
+          groupTotalCOP: number | null;
         }>;
         note: string | null;
         interestRatePct: number | null;
@@ -927,6 +1010,7 @@ export class CapitalService {
       }>;
     };
     const groups = new Map<string, Group>();
+    const payments = repaymentGroups(capital);
     for (const m of capital) {
       const isLoan = m.kind === 'LOAN_IN';
       const isOwn =
@@ -965,6 +1049,7 @@ export class CapitalService {
           amountCOP: r.amountCOP,
           paidFromBusiness: r.paidFromBusiness !== false,
           note: r.note,
+          groupTotalCOP: payments.get(r.id)?.totalCOP ?? null,
         })),
         note: m.fundingNote ?? m.note,
         counterpartyName: m.counterpartyName?.trim() || null,
@@ -1335,9 +1420,15 @@ export class CapitalService {
     return row;
   }
 
-  private toDto(m: CapitalMovement | MovementWithAllocations) {
+  private toDto(
+    m: CapitalMovement | MovementWithAllocations,
+    group?: RepaymentGroup,
+  ) {
     return {
       id: m.id,
+      /** Abono que fue parte de un pago repartido, y de cuánto fue ese pago. */
+      groupId: group?.id ?? null,
+      groupTotalCOP: group?.totalCOP ?? null,
       kind: m.kind,
       amountCOP: m.amountCOP,
       inKind: m.inKind,
