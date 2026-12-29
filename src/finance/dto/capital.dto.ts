@@ -7,6 +7,7 @@ import {
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsEnum,
@@ -151,6 +152,50 @@ export class CreateCapitalMovementDto {
 export class UpdateCapitalMovementDto extends PartialType(
   CreateCapitalMovementDto,
 ) {}
+
+/** Cuánto de un abono va a un préstamo. */
+export class LoanRepaymentSplitDto {
+  @IsString()
+  @MaxLength(40)
+  movementId!: string;
+
+  @IsInt()
+  @Min(1)
+  amountCOP!: number;
+}
+
+/** Un solo pago que abona a uno o varios préstamos ("265.000 a TC Paola"). */
+export class CreateLoanRepaymentsDto {
+  /** Día calendario Colombia 'YYYY-MM-DD'. */
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  occurredOn!: string;
+
+  /** Igual que en `CreateCapitalMovementDto`. */
+  @IsOptional()
+  @IsBoolean()
+  beforeClosing?: boolean;
+
+  /** true = salió de la caja del negocio; false = del bolsillo del dueño. */
+  @IsBoolean()
+  paidFromBusiness!: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  moneyAccountId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => LoanRepaymentSplitDto)
+  splits!: LoanRepaymentSplitDto[];
+}
 
 /** Cuánto de un gasto salió de las ventas (reinversión). 0 lo quita. */
 export class SetExpenseFundingDto {

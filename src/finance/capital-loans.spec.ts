@@ -1,5 +1,5 @@
 import { CapitalMovement } from '@prisma/client';
-import { loanLedger } from './capital.service';
+import { loanLedger, repaymentSplitError } from './capital.service';
 
 let seq = 0;
 const movement = (over: Partial<CapitalMovement>): CapitalMovement => ({
@@ -79,5 +79,57 @@ describe('loanLedger', () => {
     const ledger = loanLedger([loan, legacy]);
     expect(ledger.outstandingOf(loan)).toBe(1_276_000);
     expect(ledger.repaidFromBusinessCOP).toBe(500_000);
+  });
+});
+
+describe('repaymentSplitError', () => {
+  const setup = () => {
+    const sept13 = movement({
+      fundingSource: 'FAMILY_LOAN',
+      amountCOP: 474_000,
+    });
+    const sept21 = movement({
+      fundingSource: 'FAMILY_LOAN',
+      amountCOP: 465_000,
+    });
+    const abono = movement({
+      kind: 'LOAN_REPAYMENT',
+      amountCOP: 400_000,
+      repaysMovementId: sept13.id,
+    });
+    return { sept13, sept21, capital: [sept13, sept21, abono] };
+  };
+
+  it('acepta un pago repartido hasta lo que falta de cada préstamo', () => {
+    const { sept13, sept21, capital } = setup();
+    const splits = [
+      { movementId: sept13.id, amountCOP: 74_000 },
+      { movementId: sept21.id, amountCOP: 191_000 },
+    ];
+    expect(repaymentSplitError(capital, splits)).toBeNull();
+  });
+
+  it('rechaza abonar más de lo que falta, contando los abonos anteriores', () => {
+    const { sept13, capital } = setup();
+    expect(
+      repaymentSplitError(capital, [
+        { movementId: sept13.id, amountCOP: 74_001 },
+      ]),
+    ).toContain('le faltan 74000');
+  });
+
+  it('rechaza el mismo préstamo dos veces: juntos podrían pasarse', () => {
+    const { sept13, capital } = setup();
+    const half = { movementId: sept13.id, amountCOP: 50_000 };
+    expect(repaymentSplitError(capital, [half, half])).toContain('dos veces');
+  });
+
+  it('rechaza lo que no es préstamo o no es de esta sede', () => {
+    const ahorro = movement({ fundingSource: 'SAVINGS', amountCOP: 100_000 });
+    for (const movementId of [ahorro.id, 'ajeno']) {
+      expect(
+        repaymentSplitError([ahorro], [{ movementId, amountCOP: 1 }]),
+      ).toContain('no es un préstamo');
+    }
   });
 });

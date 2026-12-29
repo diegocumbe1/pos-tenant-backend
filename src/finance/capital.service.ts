@@ -24,6 +24,7 @@ import { resolveNature } from './expense-nature';
 import { bucketForCategory } from './expense-buckets';
 import {
   CreateCapitalMovementDto,
+  CreateLoanRepaymentsDto,
   UpdateCapitalMovementDto,
 } from './dto/capital.dto';
 import { PeriodQueryDto } from './dto/period-query.dto';
@@ -190,6 +191,29 @@ export function loanLedger(capital: CapitalMovement[]) {
 }
 
 /**
+ * Por qué no se puede registrar este reparto de un abono; `null` si está bien.
+ * Cada parte va a un préstamo distinto que exista y no pasa lo que le falta.
+ */
+export function repaymentSplitError(
+  capital: CapitalMovement[],
+  splits: Array<{ movementId: string; amountCOP: number }>,
+): string | null {
+  if (new Set(splits.map((s) => s.movementId)).size !== splits.length) {
+    return 'Un préstamo aparece dos veces en el abono';
+  }
+  const ledger = loanLedger(capital);
+  for (const split of splits) {
+    const loan = ledger.loans.find((l) => l.id === split.movementId);
+    if (!loan) return 'Ese movimiento no es un préstamo que se pueda abonar';
+    const outstanding = ledger.outstandingOf(loan);
+    if (split.amountCOP > outstanding) {
+      return `Al préstamo del ${calendarDayCO(loan.occurredAt)} le faltan ${outstanding}: no se pueden abonar ${split.amountCOP}`;
+    }
+  }
+  return null;
+}
+
+/**
  * La pestaña Inversión: cuánto puso el dueño, cuánto se reinvirtió, cuánto ya
  * recuperó, dónde está su plata y cuánto puede sacar.
  *
@@ -268,6 +292,55 @@ export class CapitalService {
       });
     });
     return this.toDto(movement);
+  }
+
+  /**
+   * Un pago que abona a uno o varios préstamos. Queda un abono POR PRÉSTAMO
+   * (el saldo se responde por préstamo), y se guardan todos o ninguno: a medias,
+   * la caja y la deuda contarían cosas distintas.
+   */
+  async createRepayments(ctx: TenantContext, dto: CreateLoanRepaymentsDto) {
+    const accountId = dto.paidFromBusiness ? dto.moneyAccountId : null;
+    await this.assertAccount(ctx, accountId);
+    const day = noonCO(dto.occurredOn);
+    const occurredAt = movementInstant(day, {
+      closings: await closingsOfDay(this.prisma, ctx, day),
+      beforeClosing: dto.beforeClosing,
+      now: new Date(),
+    });
+    const created = await this.prisma.$transaction(async (tx) => {
+      const capital = await tx.capitalMovement.findMany({
+        where: {
+          tenantId: ctx.tenantId,
+          branchId: ctx.branchId,
+          deletedAt: null,
+        },
+      });
+      const problem = repaymentSplitError(capital, dto.splits);
+      if (problem) throw new BadRequestException(problem);
+      const rows: CapitalMovement[] = [];
+      for (const split of dto.splits) {
+        rows.push(
+          await tx.capitalMovement.create({
+            data: {
+              tenantId: ctx.tenantId,
+              branchId: ctx.branchId,
+              userId: ctx.userId,
+              kind: 'LOAN_REPAYMENT',
+              amountCOP: split.amountCOP,
+              occurredAt,
+              repaysMovementId: split.movementId,
+              paidFromBusiness: dto.paidFromBusiness,
+              moneyAccountId: accountId ?? null,
+              note: dto.note?.trim() || null,
+              source: 'MANUAL',
+            },
+          }),
+        );
+      }
+      return rows;
+    });
+    return created.map((row) => this.toDto(row));
   }
 
   async update(ctx: TenantContext, id: string, dto: UpdateCapitalMovementDto) {

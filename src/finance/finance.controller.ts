@@ -28,6 +28,7 @@ import { ExpenseTemplatesService } from './expense-templates.service';
 import { CapitalService } from './capital.service';
 import {
   CreateCapitalMovementDto,
+  CreateLoanRepaymentsDto,
   SetExpenseFundingDto,
   UpdateCapitalMovementDto,
 } from './dto/capital.dto';
@@ -85,6 +86,16 @@ export class FinanceController {
     @Body() dto: CreateCapitalMovementDto,
   ) {
     return this.capital.create(ctx, dto);
+  }
+
+  /** Un pago repartido entre uno o varios préstamos. */
+  @Post('capital/repayments')
+  @RequirePermissions('restaurant:finance:write')
+  createLoanRepayments(
+    @CurrentTenant() ctx: TenantContext,
+    @Body() dto: CreateLoanRepaymentsDto,
+  ) {
+    return this.capital.createRepayments(ctx, dto);
   }
 
   @Patch('capital/movements/:id')
