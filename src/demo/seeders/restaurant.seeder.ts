@@ -1,4 +1,6 @@
 import { Prisma } from '@prisma/client';
+import { stackPrice } from '../../restaurant/modules/promotions/promotion-pricing';
+import { SERVICE_METHOD } from '../../restaurant/modules/orders/service-payment';
 import {
   addMin,
   atCO,
@@ -95,6 +97,16 @@ const RECETAS: Record<string, [string, number][]> = {
   'Queso extra': [['queso', 2]],
 };
 
+/** Combos: productos de la carta con un precio propio. Van en su categoría, de primera. */
+const COMBOS: { name: string; emoji: string; price: number; weight: number; items: [string, number][] }[] = [
+  { name: 'Combo clásico', emoji: '🍔', price: 18000, weight: 5, items: [['Hamburguesa clásica', 1], ['Gaseosa 400 ml', 1]] },
+  { name: 'Combo pareja', emoji: '💛', price: 52000, weight: 1, items: [['Hamburguesa doble carne', 2], ['Limonada natural', 2]] },
+];
+const COMBO_CAT = 'Combos';
+
+/** Promoción por fechas, activa hoy: el POS y la carta muestran el precio tachado. */
+const PROMO_LIMONADAS = { name: 'Limonadas con 15 %', pct: 15, desde: 3, hasta: 10 };
+
 /** Insumos que quedan bajos hoy, para que se vea la alerta de stock. */
 const QUEDAN_BAJOS = new Set(['limon', 'tocineta']);
 const DRINK_CATS = new Set(['Limonadas', 'Bebidas', 'Cervezas']);
@@ -117,7 +129,7 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
   const insumo = new Map(INSUMOS.map((i) => [i.key, i]));
   /** Costo por unidad de receta (g, ml o unidad). */
   const costoReceta = (i: Insumo) => i.precio / i.por;
-  type P = { id: string; name: string; price: number; cost: number; cat: string; weight: number };
+  type P = { id: string; name: string; price: number; cost: number; cat: string; weight: number; receta: [string, number][]; combo?: { productId: string; name: string; qty: number }[] };
   const products: P[] = [];
   const categories: Prisma.ProductCategoryCreateManyInput[] = [];
   const productRows: Prisma.ProductCreateManyInput[] = [];
@@ -130,24 +142,53 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
       const id = `${ctx.tenantId}-prod-${ci}-${pi}`;
       // Misma fórmula que productUnitCostCOP: suma de cantidad × costo por unidad de receta.
       const cost = Math.round(RECETAS[name].reduce((s, [k, q]) => s + q * costoReceta(insumo.get(k)!), 0));
-      products.push({ id, name, price, cost, cat: c.cat, weight });
+      products.push({ id, name, price, cost, cat: c.cat, weight, receta: RECETAS[name] });
       productRows.push({ id, ...t, categoryId, name, priceCOP: price, emoji: c.emoji, sortOrder: pi });
     }
   }
+  // Combos: el costo y los insumos salen de sus componentes, como en la app.
+  const comboCategoryId = `${ctx.tenantId}-cat-combos`;
+  categories.push({ id: comboCategoryId, ...t, name: COMBO_CAT, emoji: '🎁', sortOrder: -1 });
+  const comboRows: Prisma.ProductComboItemCreateManyInput[] = [];
+  for (const [ci, c] of COMBOS.entries()) {
+    const id = `${ctx.tenantId}-prod-combo-${ci}`;
+    const partes = c.items.map(([name, qty]) => ({ p: products.find((x) => x.name === name)!, qty }));
+    products.push({
+      id,
+      name: c.name,
+      price: c.price,
+      cost: partes.reduce((s, x) => s + x.p.cost * x.qty, 0),
+      cat: COMBO_CAT,
+      weight: c.weight,
+      receta: partes.flatMap((x) => x.p.receta.map(([k, q]): [string, number] => [k, q * x.qty])),
+      combo: partes.map((x) => ({ productId: x.p.id, name: x.p.name, qty: x.qty })),
+    });
+    productRows.push({ id, ...t, categoryId: comboCategoryId, name: c.name, priceCOP: c.price, emoji: c.emoji, sortOrder: ci, kind: 'COMBO' });
+    partes.forEach((x, i) => comboRows.push({ tenantId: ctx.tenantId, comboProductId: id, componentProductId: x.p.id, qty: x.qty, sortOrder: i }));
+  }
   await prisma.productCategory.createMany({ data: categories });
   await prisma.product.createMany({ data: productRows });
+  await prisma.productComboItem.createMany({ data: comboRows });
+  const promoId = await seedPromociones(ctx, categoryByName);
+
+  /** Lo que se cobró por el producto ese día: las limonadas bajan con la promoción. */
+  const conPromo = (p: P, d: number) =>
+    p.cat === 'Limonadas' && d <= PROMO_LIMONADAS.desde
+      ? { priceCOP: stackPrice(p.price, [{ discountType: 'PERCENT', discountValue: PROMO_LIMONADAS.pct }]), listPriceCOP: p.price, promotionId: promoId, promotionName: PROMO_LIMONADAS.name }
+      : { priceCOP: p.price, listPriceCOP: null, promotionId: null, promotionName: null };
+  const comboJson = (p: P) => (p.combo ? (p.combo as unknown as Prisma.InputJsonValue) : undefined);
 
   // Lo que gasta cada venta en insumos, para reconstruir el stock día a día.
   type Consumo = { at: Date; orderId: string; key: string; qty: number; item: string };
   const consumos: Consumo[] = [];
   const consumir = (orderId: string, at: Date, lines: { p: P; qty: number }[]) => {
     for (const l of lines) {
-      for (const [k, q] of RECETAS[l.p.name]) {
+      for (const [k, q] of l.p.receta) {
         consumos.push({ at, orderId, key: k, qty: (q * l.qty) / insumo.get(k)!.por, item: l.p.name });
       }
     }
   };
-  const mains = products.filter((p) => MAIN_CATS.has(p.cat));
+  const mains = products.filter((p) => MAIN_CATS.has(p.cat) || p.cat === COMBO_CAT);
   const drinks = products.filter((p) => DRINK_CATS.has(p.cat));
   const extras = products.filter((p) => p.cat === 'Adiciones');
 
@@ -195,6 +236,18 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
   const contribs: Prisma.PaymentContributionCreateManyInput[] = [];
   const splitItems: Prisma.PaymentSplitItemCreateManyInput[] = [];
   const todaySales: { orderId: string; method: string; amount: number; at: Date }[] = [];
+  const events: Prisma.OrderEventCreateManyInput[] = [];
+  /** Bitácora de la mesa: quién abrió, tomó, envió, entregó y cobró. */
+  const registrar = (
+    orderId: string,
+    at: Date,
+    type: Prisma.OrderEventCreateManyInput['type'],
+    actor: { id: string; name: string; role: string },
+    extra: { ticketId?: string; note?: string; metadata?: Prisma.InputJsonValue } = {},
+  ) => events.push({ tenantId: ctx.tenantId, orderId, at, type, actorId: actor.id, actorName: actor.name, actorRole: actor.role, ...extra });
+  const dueno = { id: ctx.ownerId, name: ctx.ownerName, role: 'OWNER' };
+  const cocinero = { id: cook, name: 'Cocinero Demo 1', role: 'KITCHEN' };
+  const mesero = (id: string) => ({ id, name: `Mesero Demo ${waiters.indexOf(id) + 1}`, role: 'WAITER' });
   let seq = 0;
   const nowHour = localHourCO(now);
   const ventasPorDia = new Map<number, number>();
@@ -217,22 +270,37 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
       const table = rnd.pick(tables);
       const people = rnd.weighted([{ n: 1, weight: 3 }, { n: 2, weight: 4 }, { n: 3, weight: 2 }, { n: 4, weight: 2 }]).n;
       const lines = buildOrderLines(Math.min(table.seats, people));
-      const total = lines.reduce((s, l) => s + l.p.price * l.qty, 0);
+      const subtotal = lines.reduce((s, l) => s + conPromo(l.p, d).priceCOP * l.qty, 0);
+      // Una de cada 30 cuentas con descuento en caja, y anoche una que no se cobró.
+      const servicio = d === 1 && k === 1;
+      const descuento = !servicio && seq % 30 === 7 ? Math.floor((subtotal * 0.1) / 100) * 100 : 0;
+      const total = subtotal - descuento;
+      const waiterId = rnd.pick(waiters);
       const cost = lines.reduce((s, l) => s + l.p.cost * l.qty, 0);
 
-      orders.push({ id, ...t, tableId: table.id, terminalId: TERMINAL, waiterId: rnd.pick(waiters), status: 'CLOSED', totalCOP: total, costCOP: cost, createdAt: opened, closedAt: closed });
+      orders.push({ id, ...t, tableId: table.id, terminalId: TERMINAL, waiterId, status: 'CLOSED', totalCOP: total, costCOP: cost, createdAt: opened, closedAt: closed });
       consumir(id, addMin(opened, 2), lines);
-      ventasPorDia.set(d, (ventasPorDia.get(d) ?? 0) + total);
+      if (!servicio) ventasPorDia.set(d, (ventasPorDia.get(d) ?? 0) + total);
       for (const l of lines) {
-        items.push({ orderId: id, productId: l.p.id, lineKey: l.p.id, name: l.p.name, priceCOP: l.p.price, unitCostCOP: l.p.cost, qty: l.qty, sentQty: l.qty, addedAt: opened });
+        items.push({ orderId: id, productId: l.p.id, lineKey: l.p.id, name: l.p.name, ...conPromo(l.p, d), comboComponents: comboJson(l.p), unitCostCOP: l.p.cost, qty: l.qty, sentQty: l.qty, addedAt: opened });
       }
 
       const splitId = `${id}-split`;
-      splits.push({ id: splitId, tenantId: ctx.tenantId, orderId: id, totalCOP: total, paidAt: closed });
+      splits.push({
+        id: splitId,
+        tenantId: ctx.tenantId,
+        orderId: id,
+        totalCOP: total,
+        paidAt: closed,
+        discountCOP: descuento,
+        discountPct: descuento ? 10 : null,
+        discountReason: descuento ? 'Cliente frecuente' : null,
+        discountedByUserId: descuento ? ctx.ownerId : null,
+      });
       for (const l of lines) {
-        splitItems.push({ splitId, productId: l.p.id, name: l.p.name, qty: l.qty, priceCOP: l.p.price, unitCostCOP: l.p.cost });
+        splitItems.push({ splitId, productId: l.p.id, name: l.p.name, qty: l.qty, priceCOP: conPromo(l.p, d).priceCOP, unitCostCOP: l.p.cost });
       }
-      const method = rnd.weighted([{ m: 'cash', weight: 72 }, { m: 'qr', weight: 18 }, { m: 'card', weight: 10 }]).m;
+      const method = servicio ? SERVICE_METHOD : rnd.weighted([{ m: 'cash', weight: 72 }, { m: 'qr', weight: 18 }, { m: 'card', weight: 10 }]).m;
       const step = total > 50000 ? 50000 : 10000;
       const received = method === 'cash' ? Math.ceil(total / step) * step : null;
       contribs.push({
@@ -244,13 +312,38 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
         cashChange: received !== null ? received - total : null,
       });
       if (d === 0) todaySales.push({ orderId: id, method, amount: total, at: closed });
+
+      const toma = mesero(waiterId);
+      // A veces cobra o entrega otra persona: eso es lo que deja ver "Atención de la mesa".
+      const entrega = rnd.chance(0.25) ? mesero(rnd.pick(waiters)) : toma;
+      const cobra = servicio || descuento || rnd.chance(0.3) ? dueno : toma;
+      const servida = addMin(opened, rnd.int(12, 20));
+      registrar(id, opened, 'OPENED', toma);
+      for (const l of lines) registrar(id, opened, 'ITEM_ADDED', toma, { metadata: { productId: l.p.id, name: l.p.name, deltaQty: l.qty } });
+      registrar(id, addMin(opened, 2), 'SENT_TO_KITCHEN', toma);
+      for (const l of lines) registrar(id, servida, 'ITEM_SERVED', entrega, { metadata: { lineKey: l.p.id, name: l.p.name, deltaQty: l.qty } });
+      registrar(id, servida, 'ALL_SERVED', entrega);
+      registrar(id, closed, 'PAYMENT_REGISTERED', cobra, {
+        note: servicio ? 'Servicio (no se cobró): comida del dueño' : undefined,
+        metadata: { totalCOP: total, ...(descuento ? { discountCOP: descuento } : {}) },
+      });
+      if (descuento) {
+        registrar(id, closed, 'DISCOUNT_APPLIED', cobra, {
+          note: 'Descuento de 10 %: Cliente frecuente',
+          metadata: { discountCOP: descuento, discountPct: 10, reasonLabel: 'Cliente frecuente', subtotalCOP: subtotal, totalCOP: total },
+        });
+      }
+      registrar(id, closed, 'CLOSED', cobra);
     }
   }
 
   // Mesas ocupadas ahora mismo: lo que se ve al abrir el POS.
-  const LIVE: { code: string; status: string; mins: number; ticket: 'PENDING' | 'PREPARING' | 'READY' | 'SERVED' }[] = [
+  // `parcial`: ya se llevó una parte, falta el resto.
+  const LIVE: { code: string; status: string; mins: number; ticket: 'PENDING' | 'PREPARING' | 'READY' | 'SERVED'; parcial?: boolean }[] = [
     { code: 'M-2', status: 'PREPARING', mins: 8, ticket: 'PENDING' },
     { code: 'M-5', status: 'PREPARING', mins: 18, ticket: 'PREPARING' },
+    { code: 'M-3', status: 'PREPARING', mins: 16, ticket: 'READY' },
+    { code: 'T-03', status: 'PREPARING', mins: 24, ticket: 'READY', parcial: true },
     { code: 'T-01', status: 'ON_TABLE', mins: 35, ticket: 'SERVED' },
     { code: 'M-7', status: 'PAYMENT', mins: 55, ticket: 'SERVED' },
   ];
@@ -261,9 +354,12 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
     const id = `${ctx.tenantId}-ord-live-${live.code}`;
     const opened = addMin(now, -live.mins);
     const lines = buildOrderLines(Math.min(table.seats, rnd.int(2, 4)));
-    orders.push({ id, ...t, tableId: table.id, terminalId: TERMINAL, waiterId: rnd.pick(waiters), status: 'OPEN', createdAt: opened });
+    const atiende = mesero(rnd.pick(waiters));
+    orders.push({ id, ...t, tableId: table.id, terminalId: TERMINAL, waiterId: atiende.id, status: 'OPEN', createdAt: opened });
+    registrar(id, opened, 'OPENED', atiende);
     for (const l of lines) {
-      items.push({ orderId: id, productId: l.p.id, lineKey: l.p.id, name: l.p.name, priceCOP: l.p.price, unitCostCOP: l.p.cost, qty: l.qty, sentQty: l.qty, addedAt: opened });
+      items.push({ orderId: id, productId: l.p.id, lineKey: l.p.id, name: l.p.name, ...conPromo(l.p, 0), comboComponents: comboJson(l.p), unitCostCOP: l.p.cost, qty: l.qty, sentQty: l.qty, addedAt: opened });
+      registrar(id, opened, 'ITEM_ADDED', atiende, { metadata: { productId: l.p.id, name: l.p.name, deltaQty: l.qty } });
     }
     const ticketId = `${id}-ticket`;
     const sent = addMin(opened, 2);
@@ -275,11 +371,15 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
       status: live.ticket,
       priority: live.code === 'M-5' ? 'urgent' : 'normal',
       sentAt: sent,
-      readyAt: ['READY', 'SERVED'].includes(live.ticket) ? addMin(sent, 15) : null,
+      readyAt: ['READY', 'SERVED'].includes(live.ticket) ? addMin(sent, Math.min(13, live.mins - 3)) : null,
       servedAt: live.ticket === 'SERVED' ? addMin(sent, 18) : null,
     });
-    for (const l of lines) {
-      ticketItems.push({ ticketId, productId: l.p.id, lineKey: l.p.id, name: l.p.name, qty: l.qty, notes: rnd.chance(0.2) ? rnd.pick(['Sin cebolla', 'Término medio', 'Salsas aparte']) : null });
+    registrar(id, sent, 'SENT_TO_KITCHEN', atiende, { ticketId });
+    if (['READY', 'SERVED'].includes(live.ticket)) registrar(id, addMin(sent, Math.min(13, live.mins - 3)), 'KITCHEN_READY', cocinero, { ticketId });
+    for (const [li, l] of lines.entries()) {
+      const llevadas = live.ticket === 'SERVED' || (live.parcial && li === 0) ? l.qty : 0;
+      if (llevadas) registrar(id, addMin(sent, Math.min(15, live.mins - 2)), 'ITEM_SERVED', atiende, { ticketId, metadata: { lineKey: l.p.id, name: l.p.name, deltaQty: llevadas } });
+      ticketItems.push({ ticketId, productId: l.p.id, lineKey: l.p.id, name: l.p.name, qty: l.qty, servedQty: llevadas, comboComponents: comboJson(l.p), notes: MAIN_CATS.has(l.p.cat) && rnd.chance(0.5) ? rnd.pick(['Sin cebolla', 'Salsas aparte', 'Bien asada']) : null });
     }
   }
 
@@ -290,9 +390,17 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
   await prisma.paymentSplitItem.createMany({ data: splitItems });
   await prisma.kitchenTicket.createMany({ data: tickets });
   await prisma.kitchenTicketItem.createMany({ data: ticketItems });
+  await prisma.orderEvent.createMany({ data: events });
   for (const live of LIVE) {
     await prisma.restaurantTable.update({ where: { id: `${ctx.tenantId}-table-${live.code}` }, data: { status: live.status } });
   }
+
+  // Una reserva para más tarde: la mesa sale apartada en el plano.
+  const reservada = `${ctx.tenantId}-table-M-8`;
+  await prisma.reservation.create({
+    data: { ...t, tableId: reservada, guestName: 'Reserva de ejemplo', partySize: 4, scheduledAt: addMin(now, 90), scheduledEnd: addMin(now, 210), occasion: 'birthday', notes: 'Traen torta: guardarla en la nevera' },
+  });
+  await prisma.restaurantTable.update({ where: { id: reservada }, data: { status: 'RESERVED' } });
 
   // Caja abierta hoy, con las ventas de hoy ya registradas.
   const opening = 150000;
@@ -316,6 +424,108 @@ export async function seedRestaurantDemo(ctx: SeedContext): Promise<void> {
   await seedNomina(ctx, [...waiters.map((id) => ({ id, base: 800000 })), { id: cook, base: 950000 }]);
   await seedInversion(ctx, compraInicialId);
   await seedMeta(ctx, ventasPorDia);
+  await seedCaja(ctx);
+}
+
+/** Una promoción activa hoy (por fechas) y otra por día de la semana. Devuelve la de hoy. */
+async function seedPromociones(ctx: SeedContext, categoryByName: Map<string, string>): Promise<string> {
+  const { prisma, tenantId, now } = ctx;
+  const dia = (d: number) => dayCO(now, d).toISOString().slice(0, 10);
+  const id = `${tenantId}-promo-limonadas`;
+  const perros = `${tenantId}-promo-perros`;
+  const base = { tenantId, branchId: ctx.branchId, discountType: 'PERCENT', createdByUserId: ctx.ownerId };
+  await prisma.promotion.createMany({
+    data: [
+      { ...base, id, name: PROMO_LIMONADAS.name, discountValue: PROMO_LIMONADAS.pct, startsOn: dia(PROMO_LIMONADAS.desde), endsOn: dia(-PROMO_LIMONADAS.hasta) },
+      { ...base, id: perros, name: 'Martes de perros', discountValue: 20, weekdays: [2] },
+    ],
+  });
+  await prisma.promotionTarget.createMany({
+    data: [
+      { tenantId, promotionId: id, categoryId: categoryByName.get('Limonadas')! },
+      { tenantId, promotionId: perros, categoryId: categoryByName.get('Perros')! },
+    ],
+  });
+  return id;
+}
+
+/** Días con cierre de caja. Hoy queda abierto, para que el visitante lo pruebe. */
+const CIERRES = [5, 4, 3, 2, 1];
+/** Un cierre con un faltante pequeño sin explicar: se ve cómo Lynko lo señala. */
+const FALTANTE = { dia: 3, monto: 6000 };
+
+/**
+ * Efectivo y banco, con los cierres de los últimos días. Se recorre la plata en
+ * orden: cada gasto sale de la cuenta que más tiene en ese momento, y lo contado
+ * en cada cierre es lo que había. Así cuadra con lo que calcula Finanzas → Caja.
+ */
+async function seedCaja(ctx: SeedContext): Promise<void> {
+  const { prisma, tenantId, branchId, now } = ctx;
+  const cash = `${tenantId}-acc-cash`;
+  const bank = `${tenantId}-acc-bank`;
+  // Las mismas dos cuentas con las que arranca todo negocio (CashClosingsService.accounts).
+  await prisma.moneyAccount.createMany({
+    data: [
+      { id: cash, tenantId, branchId, name: 'Efectivo', type: 'CASH', defaultForMethods: ['CASH'], sortOrder: 0 },
+      { id: bank, tenantId, branchId, name: 'Banco / Transferencias', type: 'BANK', defaultForMethods: ['TRANSFER', 'CARD', 'FINANCING', 'OTHER'], sortOrder: 1 },
+    ],
+  });
+  await prisma.capitalMovement.updateMany({ where: { tenantId }, data: { moneyAccountId: bank } });
+
+  const [aportes, pagos, gastos] = await Promise.all([
+    prisma.capitalMovement.findMany({ where: { tenantId }, select: { occurredAt: true, amountCOP: true } }),
+    prisma.paymentSplit.findMany({ where: { tenantId }, select: { paidAt: true, contributions: { select: { method: true, amount: true } } } }),
+    prisma.expense.findMany({ where: { tenantId }, select: { id: true, incurredAt: true, amountCOP: true } }),
+  ]);
+  type Paso = { at: Date; entra?: { cuenta: string; monto: number }; gasto?: { id: string; monto: number }; cierre?: number };
+  const pasos: Paso[] = [
+    ...aportes.map((a) => ({ at: a.occurredAt, entra: { cuenta: bank, monto: a.amountCOP } })),
+    ...pagos.flatMap((p) =>
+      p.contributions
+        .filter((c) => c.method !== SERVICE_METHOD)
+        .map((c) => ({ at: p.paidAt, entra: { cuenta: c.method === 'cash' ? cash : bank, monto: c.amount } })),
+    ),
+    ...gastos.map((g) => ({ at: g.incurredAt, gasto: { id: g.id, monto: g.amountCOP } })),
+    // 2:45 a. m.: después de la última mesa de esa noche.
+    ...CIERRES.map((d) => ({ at: atCO(now, d, 26, 45), cierre: d })).filter((c) => c.at < now),
+  ].sort((a, b) => a.at.getTime() - b.at.getTime());
+
+  const saldo = { [cash]: 0, [bank]: 0 };
+  const deCuenta: Record<string, string[]> = { [cash]: [], [bank]: [] };
+  for (const paso of pasos) {
+    if (paso.entra) saldo[paso.entra.cuenta] += paso.entra.monto;
+    if (paso.gasto) {
+      const cuenta = saldo[cash] > saldo[bank] ? cash : bank;
+      saldo[cuenta] -= paso.gasto.monto;
+      deCuenta[cuenta].push(paso.gasto.id);
+    }
+    if (paso.cierre === undefined) continue;
+    const esperado = { ...saldo };
+    const falta = paso.cierre === FALTANTE.dia ? FALTANTE.monto : 0;
+    saldo[cash] -= falta;
+    const dia = dayCO(now, paso.cierre).toISOString().slice(0, 10);
+    await prisma.cashClosing.create({
+      data: {
+        id: `${tenantId}-closing-${paso.cierre}`,
+        tenantId,
+        branchId,
+        day: dia,
+        closedAt: paso.at,
+        kind: 'DAY',
+        expectedTotalCOP: esperado[cash] + esperado[bank],
+        countedTotalCOP: saldo[cash] + saldo[bank],
+        note: falta ? 'Se contó dos veces' : null,
+        userId: ctx.ownerId,
+        createdAt: paso.at,
+        lines: {
+          create: [cash, bank].map((accountId) => ({ accountId, countedCOP: saldo[accountId], expectedSnapshotCOP: esperado[accountId] })),
+        },
+      },
+    });
+  }
+  for (const cuenta of [cash, bank]) {
+    await prisma.expense.updateMany({ where: { id: { in: deCuenta[cuenta] } }, data: { moneyAccountId: cuenta } });
+  }
 }
 
 /** Día de compras al proveedor: cada 7 días contando desde hoy hacia atrás. */

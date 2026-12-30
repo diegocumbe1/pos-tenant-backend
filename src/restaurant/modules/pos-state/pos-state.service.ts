@@ -44,7 +44,7 @@ export class PosStateService {
           branchId: ctx.branchId,
           status: 'OPEN',
         },
-        include: ORDER_INCLUDE,
+        include: { ...ORDER_INCLUDE, waiter: { select: { name: true } } },
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.reservation.findMany({
@@ -70,7 +70,10 @@ export class PosStateService {
           ? Math.floor((now - openOrder.createdAt.getTime()) / 60000)
           : null;
 
-        return { ...table, totalCOP, minutesOpen };
+        // Quién abrió la mesa: el salón y la comanda dicen de quién es.
+        const waiterName = openOrder?.waiter?.name ?? null;
+
+        return { ...table, totalCOP, minutesOpen, waiterName };
       }),
       areas: areas.map(({ _count, ...area }) => ({
         ...area,
